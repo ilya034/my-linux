@@ -402,39 +402,23 @@ def set_last_tdp_preset(name: str) -> None:
     save_config(cfg)
 
 
-def _mark_suppress(path: Path, seconds: float) -> None:
-    try:
-        STATE_DIR.mkdir(parents=True, exist_ok=True)
-        os.chmod(STATE_DIR, 0o755)
-        path.write_text(f"{time.monotonic() + seconds:.3f}\n")
-    except OSError:
-        pass
-
-
-def _is_suppressed(path: Path) -> bool:
-    try:
-        until = float(path.read_text().strip())
-        return time.monotonic() < until
-    except (OSError, ValueError):
-        return False
-
-
-def mark_ec_echo(expected_ec: str, seconds: float = 3.0) -> None:
+def mark_ec_echo(expected_ec: str, seconds: float = 3.0, replace: bool = False) -> None:
     """Ignore only specific EC profile echo(es) triggered by TLP/loq-power, never real user Fn+Q taps."""
     now = time.monotonic()
     profiles: dict[str, float] = {}
-    try:
-        data = json.loads(EC_ECHO_FILE.read_text())
-        if isinstance(data, dict):
-            raw_map = data.get("profiles")
-            if isinstance(raw_map, dict):
-                for k, v in raw_map.items():
-                    if isinstance(k, str) and isinstance(v, (int, float)) and float(v) > now:
-                        profiles[k] = float(v)
-            elif isinstance(data.get("profile"), str) and float(data.get("until", 0.0)) > now:
-                profiles[data["profile"]] = float(data["until"])
-    except (OSError, ValueError, json.JSONDecodeError):
-        pass
+    if not replace:
+        try:
+            data = json.loads(EC_ECHO_FILE.read_text())
+            if isinstance(data, dict):
+                raw_map = data.get("profiles")
+                if isinstance(raw_map, dict):
+                    for k, v in raw_map.items():
+                        if isinstance(k, str) and isinstance(v, (int, float)) and float(v) > now:
+                            profiles[k] = float(v)
+                elif isinstance(data.get("profile"), str) and float(data.get("until", 0.0)) > now:
+                    profiles[data["profile"]] = float(data["until"])
+        except (OSError, ValueError, json.JSONDecodeError):
+            pass
     profiles[expected_ec] = max(profiles.get(expected_ec, 0.0), now + seconds)
     try:
         STATE_DIR.mkdir(parents=True, exist_ok=True)
@@ -463,15 +447,53 @@ def is_ec_echo(ec_prof: str) -> bool:
     return False
 
 
-def mark_watch_suppress(seconds: float = 4.0, expected_ec: str | None = None) -> None:
-    """Prevent `loq-power watch` D-Bus handler from racing with explicit `tdp apply`."""
-    _mark_suppress(SUPPRESS_FILE, seconds)
+def mark_watch_suppress(
+    seconds: float = 4.0,
+    expected_ec: str | None = None,
+    tlp_profile: str | None = None,
+) -> None:
+    """Prevent `loq-power watch` D-Bus handler from racing with explicit `tdp apply`.
+
+    When `tlp_profile` is given, only that specific TLP ActiveProfile signal is suppressed
+    so subsequent user switches to other profiles (e.g. Fn+Q custom -> low-power) are never dropped.
+    """
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        os.chmod(STATE_DIR, 0o755)
+        tmp = STATE_DIR / f"watch.suppress.{os.getpid()}.tmp"
+        payload: dict[str, Any] = {"until": time.monotonic() + seconds}
+        if tlp_profile:
+            payload["profile"] = tlp_profile
+        tmp.write_text(json.dumps(payload) + "\n")
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, SUPPRESS_FILE)
+    except OSError:
+        pass
     if expected_ec:
         mark_ec_echo(expected_ec, seconds)
 
 
-def is_watch_suppressed() -> bool:
-    return _is_suppressed(SUPPRESS_FILE)
+def clear_watch_suppress() -> None:
+    try:
+        SUPPRESS_FILE.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def is_watch_suppressed(tlp_profile: str | None = None) -> bool:
+    try:
+        raw = SUPPRESS_FILE.read_text().strip()
+        if raw.startswith("{"):
+            data = json.loads(raw)
+            if isinstance(data, dict) and time.monotonic() < float(data.get("until", 0.0)):
+                sup_prof = data.get("profile")
+                if sup_prof and tlp_profile:
+                    return sup_prof == tlp_profile
+                return True
+            return False
+        return time.monotonic() < float(raw)
+    except (OSError, ValueError, json.JSONDecodeError):
+        return False
 
 
 def read_tlp_profile() -> str | None:
@@ -1504,7 +1526,10 @@ def cmd_tdp_apply(
             osd_label = f"Custom · {preset_name}" if on_ac else f"Custom · {preset_name} (BAT)"
             show_power_osd(preset_name, osd_label, cfg["desc"], "power-profile-performance-symbolic")
 
-        mark_watch_suppress(5.0, expected_ec="custom")
+        if read_tlp_profile() != tlp_target:
+            mark_watch_suppress(4.0, expected_ec="custom", tlp_profile=tlp_target)
+        else:
+            mark_ec_echo("custom", 3.0)
         set_tlp_profile(tlp_target, wait_settle=True)
 
         # Ensure clean base CPU/hardware state without touching EC back away from custom
@@ -1525,7 +1550,8 @@ def cmd_tdp_apply(
             set_wmi_values(cfg["wmi"])
 
         set_nvidia_powerd(bool(cfg.get("powerd", False)))
-        mark_ec_echo("custom", 2.0)
+        # Keep only 'custom' in ec.echo so an immediate Fn+Q -> performance is never misclassified as an echo
+        mark_ec_echo("custom", 1.5, replace=True)
         update_state(mode=base_mode, tdp=preset_name, tdp_desc=cfg["desc"], rapl_override=None)
     push_noctalia_refresh()
 
@@ -1538,7 +1564,8 @@ def cmd_tdp_stock(notify: bool = True) -> None:
         title, desc, icon = MODE_META[cur_mode]
         show_power_osd(cur_mode, f"{title} (stock)", desc, icon)
     with sync_lock():
-        mark_watch_suppress(3.0, expected_ec=ec_target)
+        clear_watch_suppress()
+        mark_ec_echo(ec_target, 2.0, replace=True)
         set_ec_profile(ec_target)
         sync_for_mode(cur_mode, quiet=False, clear_tdp=True, sleep_s70=False)
 
@@ -1748,14 +1775,18 @@ def cmd_watch() -> None:
                         if m:
                             tlp_prof = m.group(1)
                             mode = TLP_TO_MODE.get(tlp_prof, "balanced")
-                            if is_watch_suppressed():
+                            if is_watch_suppressed(tlp_prof):
                                 print(f"[loq-power] D-Bus ActiveProfile={tlp_prof} (suppressed: TDP apply in progress)", flush=True)
                                 continue
-                            print(f"[loq-power] D-Bus ActiveProfile -> {tlp_prof} (mode={mode}), syncing hardware...", flush=True)
                             expected_ecs = {MODE_TO_EC[mode]}
                             if mode == "performance" and not is_on_ac():
                                 # Lenovo EC firmware keeps balanced LED on battery even when OS requests performance
                                 expected_ecs.add("balanced")
+                            # If user already tapped Fn+Q to a newer profile while previous tlpctl ran, skip stale sync
+                            if ec_pending_profile is not None and ec_pending_profile not in expected_ecs:
+                                print(f"[loq-power] D-Bus ActiveProfile={tlp_prof} superseded by newer Fn+Q ({ec_pending_profile}), skipping stale sync.", flush=True)
+                                continue
+                            print(f"[loq-power] D-Bus ActiveProfile -> {tlp_prof} (mode={mode}), syncing hardware...", flush=True)
                             # Cancel any pending POLLPRI echo that raced ahead of this D-Bus signal
                             if ec_pending_profile in expected_ecs:
                                 ec_pending_profile = None
@@ -1841,6 +1872,7 @@ def cmd_watch() -> None:
                         had_custom_tdp = bool(load_state().get("tdp"))
                         if cur_tlp != target_tlp:
                             print(f"[loq-power] Fn+Q / EC settled -> {final_ec}; syncing OS/TLP/Noctalia -> {mapped_mode} ({target_tlp})", flush=True)
+                            clear_watch_suppress()
                             title, desc, icon = MODE_META[mapped_mode]
                             push_noctalia_mode(mapped_mode)
                             show_power_osd(mapped_mode, title, desc, icon)
@@ -1849,6 +1881,7 @@ def cmd_watch() -> None:
                         elif had_custom_tdp:
                             # E.g. Fn+Q moved custom -> performance while TLP was already performance
                             print(f"[loq-power] Fn+Q / EC settled -> {final_ec} (exiting custom TDP -> stock {mapped_mode})", flush=True)
+                            clear_watch_suppress()
                             title, desc, icon = MODE_META[mapped_mode]
                             push_noctalia_mode(mapped_mode)
                             show_power_osd(mapped_mode, title, desc, icon)
@@ -2335,7 +2368,7 @@ def main() -> None:
             if not vals:
                 sys.exit("Specify at least one limit, e.g.: loq-power tdp set --pl1 65 --pl2 110 --gpu 95 --ppab 15")
             with sync_lock():
-                mark_watch_suppress(3.0, expected_ec="custom")
+                mark_ec_echo("custom", 2.0, replace=True)
                 set_wmi_values(vals)
                 if vals.get("gpu", 0) > 45 or "ppab" in vals:
                     set_nvidia_powerd(True)
