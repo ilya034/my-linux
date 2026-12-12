@@ -119,9 +119,11 @@ EOF
 
     udevadm control --reload-rules
     systemctl daemon-reload
+    # Run `tlp start` BEFORE restarting loq-power so loq-power syncs the final TLP profile
+    # (tlp start does not emit tlp-pd D-Bus signals and resets r8169 L1.1/L1.2 ASPM).
+    tlp start
     systemctl enable loq-power.service
     systemctl restart loq-power.service
-    tlp start
 }
 
 install_kernel() {

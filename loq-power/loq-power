@@ -2069,7 +2069,22 @@ def cmd_gpu_status(all_procs: bool = False) -> None:
         else:
             print("  None (no visible processes holding dGPU).")
             if dgpu_active and os.geteuid() != 0:
-                print("  Tip: run 'loq-power gpu status --all' to also inspect root-owned processes.")
+                refcnt = read_text(Path("/sys/module/nvidia/refcnt"), "")
+                holders = len(list(Path("/sys/module/nvidia/holders").glob("*"))) if Path("/sys/module/nvidia/holders").is_dir() else 0
+                if refcnt.isdigit() and int(refcnt) > holders:
+                    hidden_fds = int(refcnt) - holders
+                    suspects: list[str] = []
+                    for p in Path("/proc").iterdir():
+                        if not p.name.isdigit():
+                            continue
+                        fd_dir = p / "fd"
+                        if not os.access(fd_dir, os.R_OK):
+                            comm = read_text(p / "comm", "")
+                            if comm in ("btop", "nvtop", "nvidia-powerd", "nvidia-persistenced"):
+                                suspects.append(f"{comm} (pid {p.name})")
+                    hint = f"; likely culprits: {', '.join(suspects)}" if suspects else ""
+                    print(f"  Note: nvidia module refcnt={refcnt} ({hidden_fds} hidden FD(s) held by root or cap-protected apps{hint}).")
+                print("  Tip: run 'loq-power gpu status --all' to also inspect root & capability-protected processes.")
     else:
         print("  'fuser' not installed; cannot list processes.")
 

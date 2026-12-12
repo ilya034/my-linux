@@ -32,7 +32,9 @@ local gpuTick = 0
 local lastGpuPollTick = -10
 local gpuCooldownTicks = 4 -- adaptive backoff: 1 tick (~3s) under load, 4 ticks (~12s) idle for RTD3 D3cold
 local statusNote = nil
-local warmupDone = false
+local openTicks = 0
+local openSession = 0
+local nativeTicksWorking = false
 
 local prevCpuTotal = nil
 local prevCpuIdle = nil
@@ -158,7 +160,7 @@ local function resetDeltas()
     prevIgpuUj = nil
     lastPkgWatts = nil
     lastIgpuWatts = nil
-    warmupDone = false
+    openTicks = 0
 end
 
 local function sampleCounters()
@@ -654,38 +656,66 @@ render = function()
     panel.render(ui.column({ gap = 8, padding = 14 }, rootChildren))
 end
 
+local function setPanelTicks(enabled)
+    if panel and panel.setWantsSecondTicks then
+        panel.setWantsSecondTicks(enabled)
+    elseif noctalia and noctalia.setWantsSecondTicks then
+        noctalia.setWantsSecondTicks(enabled)
+    end
+end
+
+local function refreshTelemetryTick()
+    sampleCounters()
+    gpuTick = gpuTick + 1
+    pollNvidiaIfActiveOnAc(false)
+    render()
+end
+
+local function scheduleFallbackTick(sid, delaySec)
+    noctalia.runAsync("sleep " .. delaySec, function()
+        if not isOpen or sid ~= openSession or nativeTicksWorking then
+            return
+        end
+        refreshTelemetryTick()
+        scheduleFallbackTick(sid, "3")
+    end)
+end
+
 function onOpen()
     isOpen = true
+    openSession = openSession + 1
+    local sid = openSession
     statusNote = nil
     gpuTick = 0
     lastGpuPollTick = -10
     gpuCooldownTicks = 4
     resetDeltas()
     sampleCounters()
-    noctalia.setUpdateInterval(400)
+    setPanelTicks(true)
     pollNvidiaIfActiveOnAc(true)
     render()
+    -- Fast 400ms first delta sample (guarantees CPU %, iGPU % & RAPL W populate even if host
+    -- does not drive periodic update() ticks on [[panel]] entries; stops immediately on close).
+    scheduleFallbackTick(sid, "0.4")
 end
 
 function onClose()
     isOpen = false
-    noctalia.setUpdateInterval(0)
+    openSession = openSession + 1
+    setPanelTicks(false)
 end
 
 function update()
     if not isOpen then
         return
     end
-    sampleCounters()
-    if not warmupDone then
-        warmupDone = true
-        noctalia.setUpdateInterval(3000)
-        render()
+    nativeTicksWorking = true
+    openTicks = openTicks + 1
+    -- Render immediately on the first 1s tick, then throttle refreshes to every 3 seconds.
+    if openTicks > 1 and ((openTicks - 1) % 3 ~= 0) then
         return
     end
-    gpuTick = gpuTick + 1
-    pollNvidiaIfActiveOnAc(false)
-    render()
+    refreshTelemetryTick()
 end
 
 function onIpc(event, _payload)
