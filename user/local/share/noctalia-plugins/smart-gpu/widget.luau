@@ -17,6 +17,7 @@ local TICK_AC_SLEEP_MS = 8000
 local TICK_BAT_ACTIVE_MS = 5000
 local TICK_BAT_SLEEP_MS = 15000
 local TICK_INIT_MS = 600
+local WAKE_GRACE_MS = 3500 -- ignore transient ACPI/Fn+Q wakes before polling NVML or expanding badge
 
 local igpuDir = nil
 local prevUptimeMs = nil
@@ -27,6 +28,7 @@ local tick = 0
 local lastPollTick = -1
 local pollCooldownTicks = 4
 local pollInFlight = false
+local activeSinceMs = nil
 local lastTemp = nil
 local lastUtil = nil
 local lastPower = nil
@@ -235,6 +237,7 @@ function update()
     -- Case 1: dGPU sleeping in D3cold -> compact icon (0 bar redraws), tooltip shows iGPU + D3cold
     if runtimeStatus == "suspended" then
         setIntervalCached(igpuPct == nil and TICK_INIT_MS or (onAc and TICK_AC_SLEEP_MS or TICK_BAT_SLEEP_MS))
+        activeSinceMs = nil
         lastTemp = nil
         lastUtil = nil
         lastPower = nil
@@ -252,6 +255,7 @@ function update()
 
     -- Case 2: dGPU active on battery -> badge without NVML poll so dGPU can sleep asap
     if not onAc then
+        activeSinceMs = nil
         setIntervalCached(igpuPct == nil and TICK_INIT_MS or TICK_BAT_ACTIVE_MS)
         local tip = table.concat({
             string.format("RTX 5060: %s (активна на батарее, NVML off)", powerState ~= "" and powerState or "D0"),
@@ -262,8 +266,23 @@ function update()
         return
     end
 
-    -- Case 3: dGPU active on AC -> temp + VRAM with adaptive polling
+    -- Case 3: dGPU active on AC -> grace window first so transient Fn+Q/ACPI wakes aren't prolonged by nvidia-smi
     setIntervalCached(igpuPct == nil and TICK_INIT_MS or TICK_AC_ACTIVE_MS)
+    local nowMs = prevUptimeMs or readUptimeMs()
+    if activeSinceMs == nil and nowMs then
+        activeSinceMs = nowMs
+    end
+    local awakeMs = (nowMs and activeSinceMs) and (nowMs - activeSinceMs) or WAKE_GRACE_MS
+    if awakeMs < WAKE_GRACE_MS then
+        local tip = table.concat({
+            readIgpuLine(igpuPct),
+            string.format("RTX 5060: %s (краткое пробуждение, ожидание RTD3...)", powerState ~= "" and powerState or "D0"),
+            "ЛКМ — открыть панель LOQ Power",
+        }, "\n")
+        setWidgetCached(true, "gpu-usage", "", tip, "on_surface_variant")
+        return
+    end
+
     if lastTemp then
         local color = (lastTemp >= 82) and "error" or ((lastTemp >= 72) and "tertiary" or "primary")
         setWidgetCached(true, "gpu-usage", formatBarText(lastTemp, lastVramUsed), buildActiveAcTooltip(igpuPct), color)
