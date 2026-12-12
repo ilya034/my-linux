@@ -1,0 +1,13 @@
+#!/bin/sh
+# Re-apply r8169 ASPM L1/L1.2 when Realtek Ethernet link changes state
+IFACE="$1"
+ACTION="$2"
+case "$ACTION" in
+    up|down|connectivity-change)
+        if [ -e "/sys/class/net/$IFACE/device/vendor" ] && \
+           [ "$(cat "/sys/class/net/$IFACE/device/vendor" 2>/dev/null)" = "0x10ec" ] && \
+           [ "$(cat "/sys/class/net/$IFACE/device/device" 2>/dev/null)" = "0x8168" ]; then
+            /usr/local/bin/loq-power hw r8169 -q
+        fi
+        ;;
+esac

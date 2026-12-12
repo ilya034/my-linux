@@ -1,0 +1,2304 @@
+#!/usr/bin/env python3
+"""
+loq-power: Unified layered power manager for Lenovo LOQ 15IRX10
+(i7-13650HX + RTX 5060 Mobile, CachyOS + TLP 1.11 + Hyprland/Noctalia).
+
+Layered Architecture:
+  1. Top-level Modes (`loq-power mode <low|balanced|performance|cycle>`):
+       - low         -> TLP power-saver + EC low-power + E-cores (12-19) + RAPL 12/20W + XHCI LTR ignore + powerd OFF
+       - balanced    -> TLP balanced    + EC balanced  + all 20 threads + 4.9 GHz unclamp + RAPL stock + powerd OFF (AC default)
+       - performance -> TLP performance + EC performance + all 20 threads + 4.9 GHz unclamp + RAPL stock + powerd ON (AC)
+       Synced identically across CLI, Noctalia UI, SUPER+SHIFT+P, Fn+Q (EC), and AC<->BAT.
+  2. Custom TDP/TGP Modes (`loq-power tdp <list|apply|stock|set|rapl>`):
+       - game-cool, max, cpu-max (AC WMI custom limits) + stock reset + manual WMI / RAPL.
+       - Active TDP override is persisted in /run/loq-power/state.json and automatically cleared on mode switch.
+  3. Per-Category Controls:
+       - `ec`      : direct Lenovo EC platform_profile
+       - `cpu`     : user.slice AllowedCPUs (all/ecores/2p8e) & frequency unclamp
+       - `gpu`     : RTX 5060 RTD3 inspection (no-wake) & nvidia-powerd
+       - `ui`      : Hyprland refresh/visuals & PipeWire quantum (via hypr-power-mode)
+       - `hw`      : always-on hardware hygiene (r8169 ASPM, XHCI LTR, S70 BLADE PS4, sync)
+       - `battery` : Lenovo conservation / full / fast charge mode
+"""
+
+from __future__ import annotations
+
+import argparse
+import glob
+import json
+import os
+import re
+import select
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+# ---------------------------------------------------------------------------
+# Sysfs, runtime state & service paths
+# ---------------------------------------------------------------------------
+
+POWER_SUPPLY_DIR = Path("/sys/class/power_supply")
+WMI_OTHER_DIR = Path("/sys/class/firmware-attributes/lenovo-wmi-other-0/attributes")
+RAPL_PKG = Path("/sys/class/powercap/intel-rapl:0")
+RAPL_MMIO = Path("/sys/class/powercap/intel-rapl-mmio:0")
+BAT_DIR = Path("/sys/class/power_supply/BAT1")
+DGPU_PCI = Path("/sys/bus/pci/devices/0000:01:00.0")
+IGPU_DRM = Path("/sys/class/drm/card1")
+CPU0_FREQ = Path("/sys/devices/system/cpu/cpu0/cpufreq")
+INTEL_PSTATE = Path("/sys/devices/system/cpu/intel_pstate")
+PMC_DIR = Path("/sys/kernel/debug/pmc_core")
+
+STATE_DIR = Path("/run/loq-power")
+STATE_FILE = STATE_DIR / "state.json"
+SUPPRESS_FILE = STATE_DIR / "watch.suppress"
+EC_ECHO_FILE = STATE_DIR / "ec.echo"
+
+CONFIG_DIR = Path("/var/lib/loq-power")
+CONFIG_FILE = CONFIG_DIR / "config.json"
+DEFAULT_FNQ_TDP = "game-cool"
+EC_DEBOUNCE_S = 0.30
+
+OSD_ICONS = {
+    "low": "leaf",
+    "balanced": "bolt",
+    "performance": "flame",
+    "game-cool": "device-gamepad-2",
+    "max": "rocket",
+    "cpu-max": "cpu",
+    "custom": "adjustments",
+}
+
+DBUS_DEST = "org.freedesktop.UPower.PowerProfiles"
+DBUS_PATH = "/org/freedesktop/UPower/PowerProfiles"
+UDISKS_DEST = "org.freedesktop.UDisks2"
+UDISKS_SERVICE = "udisks2.service"
+GVFS_UDISKS_SERVICE = "gvfs-udisks2-volume-monitor.service"
+NVIDIA_POWERD_SERVICE = "nvidia-powerd.service"
+NVIDIA_POWERD_DROPIN = Path("/etc/systemd/system/nvidia-powerd.service.d/10-no-cpufreq-write.conf")
+TLP_LOCK_FILE = Path("/run/tlp/lock_tlp")
+
+UDISKS_GUI_CLIENTS = (
+    "nautilus",
+    "dolphin",
+    "thunar",
+    "nemo",
+    "pcmanfm",
+    "pcmanfm-qt",
+    "caja",
+    "cosmic-files",
+    "gparted",
+    "gpartedbin",
+    "gnome-disks",
+    "baobab",
+    "kde-partitionmanager",
+)
+
+S70_AUTO_SLEEP_DELAY_S = 12.0
+S70_POLL_INTERVAL_S = 5.0
+S70_CIRCUIT_WINDOW_S = 90.0
+S70_CIRCUIT_MAX_ATTEMPTS = 3
+S70_CIRCUIT_BACKOFF_S = 300.0
+
+R8169_ASPM_ATTRS = ("l1_aspm", "l1_1_aspm", "l1_2_aspm", "l1_1_pcipm", "l1_2_pcipm")
+
+# ---------------------------------------------------------------------------
+# Mode & TDP definitions
+# ---------------------------------------------------------------------------
+
+MODE_ORDER = ("low", "balanced", "performance")
+
+MODE_ALIASES = {
+    "low": "low",
+    "power-saver": "low",
+    "low-power": "low",
+    "eco": "low",
+    "quiet": "low",
+    "balanced": "balanced",
+    "bal": "balanced",
+    "performance": "performance",
+    "perf": "performance",
+}
+
+MODE_TO_TLP = {
+    "low": "power-saver",
+    "balanced": "balanced",
+    "performance": "performance",
+}
+
+TLP_TO_MODE = {
+    "power-saver": "low",
+    "balanced": "balanced",
+    "performance": "performance",
+}
+
+MODE_TO_EC = {
+    "low": "low-power",
+    "balanced": "balanced",
+    "performance": "performance",
+}
+
+EC_TO_MODE = {
+    "low-power": "low",
+    "balanced": "balanced",
+    "performance": "performance",
+    "max-power": "performance",
+}
+
+LOW_RAPL_WATTS = (12, 20)
+STOCK_RAPL_FALLBACK = {
+    "balanced": (65, 125),
+    "performance": (95, 162),
+}
+
+MODE_META = {
+    "low": (
+        "Low",
+        "EC low-power, E-cores (12-19), RAPL 12/20W, Turbo OFF, iGPU 500 MHz, UI 60Hz",
+        "battery-level-30-symbolic",
+    ),
+    "balanced": (
+        "Balanced",
+        "EC balanced, all 20 threads, Turbo 4.7–4.9 GHz, powerd OFF, UI 144Hz",
+        "power-profile-balanced-symbolic",
+    ),
+    "performance": (
+        "Performance",
+        "EC performance, all 20 threads, Turbo 4.7–4.9 GHz, powerd ON (AC), UI 144Hz",
+        "power-profile-performance-symbolic",
+    ),
+}
+
+ATTR_MAP = {
+    "pl1": ("ppt_pl1_spl", "CPU PL1 sustained (W)"),
+    "pl2": ("ppt_pl2_sppt", "CPU PL2 short-term (W)"),
+    "cl": ("ppt_cpu_cl", "CPU cross-load w/ GPU (W)"),
+    "tau": ("ppt_pl1_tau", "CPU PL1 tau window (s)"),
+    "gpu": ("gpu_nv_ctgp", "GPU cTGP base (W)"),
+    "ppab": ("gpu_nv_ppab", "GPU Dynamic Boost PPAB (W)"),
+    "gpu_cpu_boost": ("gpu_nv_cpu_boost", "GPU->CPU boost (W)"),
+    "ac_offset": ("gpu_nv_ac_offset", "GPU AC baseline offset (W)"),
+}
+
+TDP_PRESETS: dict[str, dict[str, Any]] = {
+    "game-cool": {
+        "desc": "Игры без перегрева CPU (CPU 55/85W, CL 45W | GPU 95+15W | powerd ON)",
+        "base_mode": "performance",
+        "wmi": {"pl1": 55, "pl2": 85, "cl": 45, "gpu": 95, "ppab": 15},
+        "powerd": True,
+    },
+    "max": {
+        "desc": "Максимум CPU+GPU (CPU 85/157W, CL 65W | GPU 100+15W | powerd ON)",
+        "base_mode": "performance",
+        "wmi": {"pl1": 85, "pl2": 157, "cl": 65, "gpu": 100, "ppab": 15},
+        "powerd": True,
+    },
+    "cpu-max": {
+        "desc": "Максимум CPU без dGPU (CPU 85/145W, CL 70W | GPU 50+10W | powerd OFF)",
+        "base_mode": "performance",
+        "wmi": {"pl1": 85, "pl2": 145, "cl": 70, "gpu": 50, "ppab": 10},
+        "powerd": False,
+    },
+}
+
+
+# ---------------------------------------------------------------------------
+# Low-level sysfs, power-source & state helpers
+# ---------------------------------------------------------------------------
+
+def read_text(path: Path, default: str = "N/A") -> str:
+    try:
+        return path.read_text().strip()
+    except OSError:
+        return default
+
+
+def write_text(path: Path, value: str) -> None:
+    path.write_text(f"{value}\n")
+
+
+def ensure_root() -> None:
+    if os.geteuid() != 0:
+        real_self = os.path.realpath(__file__)
+        if real_self == "/usr/local/bin/loq-power":
+            os.execvp("sudo", ["sudo", "/usr/local/bin/loq-power", *sys.argv[1:]])
+        os.execvp("sudo", ["sudo", sys.executable, real_self, *sys.argv[1:]])
+
+
+def get_external_power_sources() -> list[tuple[str, str, bool]]:
+    """Return [(name, type, online)] for all non-Battery power_supply entries (ACAD + USB-C PD)."""
+    sources: list[tuple[str, str, bool]] = []
+    if not POWER_SUPPLY_DIR.is_dir():
+        return sources
+    for entry in sorted(POWER_SUPPLY_DIR.iterdir()):
+        ptype = read_text(entry / "type", "")
+        if not ptype or ptype == "Battery":
+            continue
+        online_file = entry / "online"
+        if not online_file.exists():
+            continue
+        sources.append((entry.name, ptype, read_text(online_file, "0") == "1"))
+    return sources
+
+
+def is_on_ac() -> bool:
+    """True if mains adapter (ACAD) OR USB-C PD power supply is online."""
+    sources = get_external_power_sources()
+    if sources:
+        return any(online for _, _, online in sources)
+    return read_text(POWER_SUPPLY_DIR / "ACAD/online", "0") == "1"
+
+
+def format_power_source() -> str:
+    sources = get_external_power_sources()
+    online_srcs = [f"{name} ({ptype})" for name, ptype, online in sources if online]
+    if online_srcs:
+        return f"AC / External ({', '.join(online_srcs)})"
+    if sources:
+        details = ", ".join(f"{name}=0" for name, _, _ in sources)
+        return f"Battery ({details})"
+    return "AC" if is_on_ac() else "Battery"
+
+
+def load_state() -> dict[str, Any]:
+    try:
+        data = json.loads(STATE_FILE.read_text())
+        if isinstance(data, dict):
+            return data
+    except (OSError, json.JSONDecodeError):
+        pass
+    return {}
+
+
+def save_state(state: dict[str, Any]) -> None:
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        os.chmod(STATE_DIR, 0o755)
+        tmp = STATE_DIR / f"state.json.{os.getpid()}.tmp"
+        tmp.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n")
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, STATE_FILE)
+    except OSError:
+        pass
+
+
+def update_state(**updates: Any) -> dict[str, Any]:
+    state = load_state()
+    for k, v in updates.items():
+        if v is None:
+            state.pop(k, None)
+        else:
+            state[k] = v
+    state["updated_at"] = int(time.time())
+    save_state(state)
+    return state
+
+
+def load_config() -> dict[str, Any]:
+    try:
+        data = json.loads(CONFIG_FILE.read_text())
+        if isinstance(data, dict):
+            return data
+    except (OSError, json.JSONDecodeError):
+        pass
+    return {}
+
+
+def save_config(cfg: dict[str, Any]) -> None:
+    try:
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        os.chmod(CONFIG_DIR, 0o755)
+        tmp = CONFIG_DIR / f"config.json.{os.getpid()}.tmp"
+        tmp.write_text(json.dumps(cfg, indent=2, sort_keys=True) + "\n")
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, CONFIG_FILE)
+    except OSError:
+        pass
+
+
+def get_last_tdp_preset() -> str:
+    name = load_config().get("fnq_custom_tdp")
+    if isinstance(name, str) and name in TDP_PRESETS:
+        return name
+    return DEFAULT_FNQ_TDP
+
+
+def set_last_tdp_preset(name: str) -> None:
+    if name not in TDP_PRESETS:
+        return
+    cfg = load_config()
+    cfg["fnq_custom_tdp"] = name
+    save_config(cfg)
+
+
+def _mark_suppress(path: Path, seconds: float) -> None:
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        os.chmod(STATE_DIR, 0o755)
+        path.write_text(f"{time.monotonic() + seconds:.3f}\n")
+    except OSError:
+        pass
+
+
+def _is_suppressed(path: Path) -> bool:
+    try:
+        until = float(path.read_text().strip())
+        return time.monotonic() < until
+    except (OSError, ValueError):
+        return False
+
+
+def mark_ec_echo(expected_ec: str, seconds: float = 3.0) -> None:
+    """Ignore only the specific EC profile echo triggered by TLP/loq-power, never real user Fn+Q taps."""
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        os.chmod(STATE_DIR, 0o755)
+        tmp = STATE_DIR / f"ec.echo.{os.getpid()}.tmp"
+        tmp.write_text(json.dumps({"profile": expected_ec, "until": time.monotonic() + seconds}) + "\n")
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, EC_ECHO_FILE)
+    except OSError:
+        pass
+
+
+def is_ec_echo(ec_prof: str) -> bool:
+    try:
+        data = json.loads(EC_ECHO_FILE.read_text())
+        if isinstance(data, dict) and time.monotonic() < float(data.get("until", 0.0)):
+            return data.get("profile") == ec_prof
+    except (OSError, ValueError, json.JSONDecodeError):
+        pass
+    return False
+
+
+def mark_watch_suppress(seconds: float = 4.0, expected_ec: str | None = None) -> None:
+    """Prevent `loq-power watch` D-Bus handler from racing with explicit `tdp apply`."""
+    _mark_suppress(SUPPRESS_FILE, seconds)
+    if expected_ec:
+        mark_ec_echo(expected_ec, seconds)
+
+
+def is_watch_suppressed() -> bool:
+    return _is_suppressed(SUPPRESS_FILE)
+
+
+def read_tlp_profile() -> str | None:
+    if not shutil.which("tlpctl"):
+        return None
+    res = subprocess.run(["tlpctl", "get"], capture_output=True, text=True)
+    if res.returncode == 0:
+        val = res.stdout.strip()
+        if val:
+            return val
+    return None
+
+
+def read_current_mode() -> str:
+    tlp_prof = read_tlp_profile()
+    if tlp_prof in TLP_TO_MODE:
+        return TLP_TO_MODE[tlp_prof]
+    state_mode = load_state().get("mode")
+    if state_mode in MODE_ORDER:
+        return str(state_mode)
+    return "balanced" if is_on_ac() else "low"
+
+
+def normalize_mode(raw: str) -> str:
+    m = MODE_ALIASES.get(raw.lower())
+    if not m:
+        sys.exit(f"Error: unknown mode '{raw}'. Choose from: {', '.join(MODE_ORDER)}")
+    return m
+
+
+def get_service_state(unit: str) -> str:
+    if not shutil.which("systemctl"):
+        return "N/A"
+    res = subprocess.run(["systemctl", "is-active", unit], capture_output=True, text=True)
+    return res.stdout.strip() or "inactive"
+
+
+def _detect_wayland_display(uid: str) -> str | None:
+    rdir = Path(f"/run/user/{uid}")
+    for sock in sorted(rdir.glob("noctalia-wayland-*.sock")):
+        m = re.match(r"^noctalia-(wayland-[^./]+)\.sock$", sock.name)
+        if m:
+            return m.group(1)
+    for sock in sorted(rdir.glob("wayland-*")):
+        if not sock.name.endswith(".lock"):
+            return sock.name
+    return None
+
+
+def _run_in_user_sessions(cmd: list[str], timeout_s: float = 1.5) -> bool:
+    """Run a lightweight IPC command (noctalia msg / notify-send) in active graphical user session(s)."""
+    if os.geteuid() != 0:
+        env = os.environ.copy()
+        if not env.get("WAYLAND_DISPLAY"):
+            wd = _detect_wayland_display(str(os.getuid()))
+            if wd:
+                env["WAYLAND_DISPLAY"] = wd
+        try:
+            res = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=timeout_s, check=False)
+            return res.returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+
+    if not (shutil.which("loginctl") and shutil.which("runuser")):
+        return False
+    try:
+        res = subprocess.run(["loginctl", "list-users", "--no-legend"], capture_output=True, text=True, timeout=1.0)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    if res.returncode != 0:
+        return False
+    ok = False
+    for line in res.stdout.splitlines():
+        parts = line.split()
+        if len(parts) < 2 or not parts[0].isdigit():
+            continue
+        uid, user = parts[0], parts[1]
+        bus_path = Path(f"/run/user/{uid}/bus")
+        if not bus_path.exists():
+            continue
+        env_args = [
+            f"XDG_RUNTIME_DIR=/run/user/{uid}",
+            f"DBUS_SESSION_BUS_ADDRESS=unix:path={bus_path}",
+        ]
+        wd = _detect_wayland_display(uid)
+        if wd:
+            env_args.append(f"WAYLAND_DISPLAY={wd}")
+        try:
+            r = subprocess.run(
+                ["runuser", "-u", user, "--", "env", *env_args, *cmd],
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+                check=False,
+            )
+            if r.returncode == 0:
+                ok = True
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    return ok
+
+
+def push_noctalia_mode(target: str) -> None:
+    """Optimistically push the new mode/TDP badge to the Noctalia bar widget (<20ms, before TLP finishes)."""
+    if not shutil.which("noctalia"):
+        return
+    _run_in_user_sessions(["noctalia", "msg", "plugin", "local/loq-power:status", "all", "set", target], timeout_s=1.0)
+
+
+def push_noctalia_refresh() -> None:
+    """Push instant refresh event to Noctalia widgets & panel in one shell call (0 polling needed)."""
+    if not shutil.which("noctalia"):
+        return
+    _run_in_user_sessions(
+        [
+            "sh",
+            "-c",
+            "noctalia msg plugin local/loq-power:status all refresh >/dev/null 2>&1; "
+            "noctalia msg plugin local/loq-power:panel all refresh >/dev/null 2>&1; "
+            "noctalia msg plugin local/battery-power:power all refresh >/dev/null 2>&1",
+        ],
+        timeout_s=1.5,
+    )
+
+
+def show_power_osd(kind: str, label: str, fallback_body: str = "", fallback_icon: str = "preferences-system-power") -> None:
+    """Display native Noctalia center OSD (falls back to notify-send if Noctalia is unavailable)."""
+    if shutil.which("noctalia"):
+        glyph = OSD_ICONS.get(kind, "bolt")
+        if _run_in_user_sessions(["noctalia", "msg", "osd-show", glyph, label], timeout_s=1.2):
+            return
+    if shutil.which("notify-send"):
+        _run_in_user_sessions(
+            [
+                "notify-send",
+                "-a", "loq-power",
+                "-i", fallback_icon,
+                "-t", "2200",
+                "-h", "string:x-canonical-private-synchronous:loq-power",
+                label,
+                fallback_body,
+            ],
+            timeout_s=1.5,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Layer 1: Always-on Hardware Hygiene (r8169 ASPM, XHCI LTR, S70 BLADE, unclamp)
+# ---------------------------------------------------------------------------
+
+def find_r8168_devs() -> list[Path]:
+    devs: list[Path] = []
+    for d in sorted(Path("/sys/bus/pci/devices").glob("*")):
+        if read_text(d / "vendor", "") == "0x10ec" and read_text(d / "device", "") == "0x8168":
+            devs.append(d)
+    return devs
+
+
+def apply_r8169_aspm(quiet: bool = False) -> None:
+    devs = find_r8168_devs()
+    for d in devs:
+        for attr in R8169_ASPM_ATTRS:
+            f = d / "link" / attr
+            if f.exists():
+                try:
+                    write_text(f, "1")
+                except OSError:
+                    pass
+    if not quiet and devs:
+        print(f"[OK] r8169 ASPM L1/L1.1/L1.2 enforced on {', '.join(d.name for d in devs)}")
+
+
+def format_r8169_status() -> str:
+    devs = find_r8168_devs()
+    if not devs:
+        return "not found"
+    parts: list[str] = []
+    for d in devs:
+        st = read_text(d / "power_state")
+        rt = read_text(d / "power/runtime_status")
+        l1 = read_text(d / "link/l1_aspm")
+        l11 = read_text(d / "link/l1_1_aspm")
+        l12 = read_text(d / "link/l1_2_aspm")
+        parts.append(f"{d.name} state={st} rt={rt} L1={l1} L1.1={l11} L1.2={l12}")
+    return "; ".join(parts)
+
+
+def read_xhci_ltr_line() -> tuple[str | None, str | None, str]:
+    ltr_show = PMC_DIR / "ltr_show"
+    try:
+        for line in ltr_show.read_text().splitlines():
+            cols = line.split()
+            if len(cols) >= 2 and cols[1] == "PMC0:XHCI":
+                m = re.search(r"LTR_IGNORE:\s*([01])", line)
+                return cols[0], (m.group(1) if m else None), line.strip()
+    except OSError:
+        return None, None, "unreadable (needs root / debugfs)"
+    return None, None, "PMC0:XHCI not found"
+
+
+def apply_xhci_ltr(action: str, quiet: bool = False) -> None:
+    target = ("restore" if is_on_ac() else "ignore") if action == "auto" else action
+    idx, cur, _ = read_xhci_ltr_line()
+    if idx is None:
+        return
+    try:
+        if target == "ignore" and cur != "1":
+            write_text(PMC_DIR / "ltr_ignore", idx)
+            if not quiet:
+                print(f"[OK] PMC0:XHCI (idx {idx}) LTR_IGNORE -> 1")
+        elif target == "restore" and cur != "0":
+            write_text(PMC_DIR / "ltr_restore", idx)
+            if not quiet:
+                print(f"[OK] PMC0:XHCI (idx {idx}) LTR_IGNORE -> 0")
+    except OSError as exc:
+        if not quiet:
+            print(f"[WARN] PMC0:XHCI LTR update failed: {exc}", file=sys.stderr)
+
+
+def find_s70_nvme_ctrls() -> list[tuple[str, Path]]:
+    """Find ADATA XPG GAMMIX S70 BLADE (1cc1:5370) NVMe controller(s) dynamically."""
+    found: list[tuple[str, Path]] = []
+    for ctrl in sorted(Path("/sys/class/nvme").glob("nvme*")):
+        dev = ctrl / "device"
+        if read_text(dev / "vendor", "") == "0x1cc1" and read_text(dev / "device", "") == "0x5370":
+            found.append((ctrl.name, ctrl))
+    return found
+
+
+def is_nvme_ctrl_mounted(ctrl_name: str) -> bool:
+    prefix = f"/dev/{ctrl_name}n"
+    try:
+        for line in Path("/proc/mounts").read_text().splitlines():
+            if line.startswith(prefix):
+                return True
+    except OSError:
+        return True
+    return False
+
+
+def is_nvme_ctrl_busy(ctrl_name: str) -> bool:
+    if is_nvme_ctrl_mounted(ctrl_name):
+        return True
+    for blk in Path("/sys/block").glob(f"{ctrl_name}n*"):
+        for holder_dir in [blk / "holders", *(p / "holders" for p in blk.glob(f"{blk.name}p*"))]:
+            try:
+                if holder_dir.is_dir() and any(holder_dir.iterdir()):
+                    return True
+            except OSError:
+                return True
+        inflight = read_text(blk / "inflight", "0 0").split()
+        if any(x.isdigit() and int(x) > 0 for x in inflight):
+            return True
+    return False
+
+
+def get_s70_udisks_tokens() -> list[str]:
+    tokens: list[str] = []
+    for _, ctrl in find_s70_nvme_ctrls():
+        model = read_text(ctrl / "model", "")
+        norm = re.sub(r"[^A-Za-z0-9]+", "_", model).strip("_")
+        if norm and norm not in tokens:
+            tokens.append(norm)
+    if "S70_BLADE" not in tokens:
+        tokens.append("S70_BLADE")
+    return tokens
+
+
+def is_udisks2_active() -> bool:
+    if not shutil.which("systemctl"):
+        return False
+    res = subprocess.run(["systemctl", "is-active", "--quiet", UDISKS_SERVICE], capture_output=True)
+    return res.returncode == 0
+
+
+def find_active_udisks_gui_clients() -> list[str]:
+    targets = set(UDISKS_GUI_CLIENTS)
+    found: set[str] = set()
+    for p in Path("/proc").iterdir():
+        if not p.name.isdigit():
+            continue
+        try:
+            comm = (p / "comm").read_text().strip()
+        except OSError:
+            continue
+        if comm in targets:
+            found.add(comm)
+    return sorted(found)
+
+
+def has_active_udisks_jobs() -> bool:
+    if not is_udisks2_active() or not shutil.which("busctl"):
+        return False
+    res = subprocess.run(["busctl", "tree", UDISKS_DEST, "--list"], capture_output=True, text=True)
+    if res.returncode != 0:
+        return False
+    return any("/org/freedesktop/UDisks2/jobs/" in line for line in res.stdout.splitlines())
+
+
+def get_s70_sleep_blockers(include_gui: bool = True) -> list[str]:
+    blockers: list[str] = []
+    for ctrl_name, _ in find_s70_nvme_ctrls():
+        if is_nvme_ctrl_busy(ctrl_name):
+            blockers.append(f"{ctrl_name} busy/mounted")
+    if is_udisks2_active():
+        if has_active_udisks_jobs():
+            blockers.append("udisks2 job active")
+        if include_gui:
+            clients = find_active_udisks_gui_clients()
+            if clients:
+                blockers.append(f"GUI client: {', '.join(clients)}")
+    return blockers
+
+
+def is_gvfs_udisks2_running() -> bool:
+    for p in Path("/proc").iterdir():
+        if not p.name.isdigit():
+            continue
+        try:
+            if (p / "comm").read_text().strip() == "gvfs-udisks2-vo":
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def stop_udisks2_stack(quiet: bool = False) -> bool:
+    stopped_any = False
+    if is_gvfs_udisks2_running() and shutil.which("loginctl") and shutil.which("runuser") and shutil.which("systemctl"):
+        res = subprocess.run(["loginctl", "list-users", "--no-legend"], capture_output=True, text=True)
+        if res.returncode == 0:
+            for line in res.stdout.splitlines():
+                parts = line.split()
+                if len(parts) < 2 or not parts[0].isdigit():
+                    continue
+                uid, user = parts[0], parts[1]
+                bus_path = Path(f"/run/user/{uid}/bus")
+                if not bus_path.exists():
+                    continue
+                env_cmd = [
+                    "runuser", "-u", user, "--",
+                    "env", f"XDG_RUNTIME_DIR=/run/user/{uid}",
+                    f"DBUS_SESSION_BUS_ADDRESS=unix:path={bus_path}",
+                    "systemctl", "--user", "stop", GVFS_UDISKS_SERVICE,
+                ]
+                r_gvfs = subprocess.run(env_cmd, capture_output=True, text=True)
+                if r_gvfs.returncode == 0:
+                    stopped_any = True
+
+    if is_udisks2_active() and shutil.which("systemctl"):
+        r_ud = subprocess.run(["systemctl", "stop", UDISKS_SERVICE], capture_output=True, text=True)
+        if r_ud.returncode == 0:
+            stopped_any = True
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and is_udisks2_active():
+                time.sleep(0.1)
+    if stopped_any and not quiet:
+        st = "active" if is_udisks2_active() else "inactive"
+        print(f"[OK] Stopped UDisks2/GVFS volume monitor stack (udisks2={st})")
+    return not is_udisks2_active()
+
+
+def sleep_unmounted_s70_ps4(quiet: bool = False, reset: bool = True, stop_udisks: str = "if-idle") -> str:
+    ctrls = find_s70_nvme_ctrls()
+    if not ctrls:
+        return "none"
+    if not shutil.which("nvme"):
+        return "failed"
+
+    unmounted_ctrls = [(name, path) for name, path in ctrls if not is_nvme_ctrl_busy(name)]
+    if not unmounted_ctrls:
+        if not quiet:
+            print("[SKIP] S70 BLADE is mounted/busy; leaving active.")
+        return "busy"
+
+    if is_udisks2_active():
+        if stop_udisks == "if-idle":
+            blockers = get_s70_sleep_blockers(include_gui=True)
+            if blockers:
+                if not quiet:
+                    print(f"[DEFER] S70 BLADE sleep deferred ({'; '.join(blockers)})")
+                return "deferred"
+            stop_udisks2_stack(quiet=quiet)
+        elif stop_udisks == "force":
+            if has_active_udisks_jobs():
+                if not quiet:
+                    print("[DEFER] S70 BLADE sleep deferred (udisks2 job active)")
+                return "deferred"
+            stop_udisks2_stack(quiet=quiet)
+
+    slept_any = False
+    for ctrl_name, ctrl_path in unmounted_ctrls:
+        dev_node = f"/dev/{ctrl_name}"
+        did_reset = False
+        if reset:
+            r_rst = subprocess.run(["nvme", "reset", dev_node], capture_output=True, text=True)
+            if r_rst.returncode == 0:
+                did_reset = True
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    if read_text(ctrl_path / "state", "") == "live":
+                        break
+                    time.sleep(0.1)
+                if shutil.which("udevadm"):
+                    subprocess.run(["udevadm", "settle", "--timeout=3"], capture_output=True, text=True)
+                time.sleep(0.5)
+            else:
+                subprocess.run(["nvme", "set-feature", dev_node, "-f", "0x02", "-V", "0"], capture_output=True, text=True)
+                time.sleep(0.5)
+        res = subprocess.run(
+            ["nvme", "set-feature", dev_node, "-f", "0x02", "-V", "4"],
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode == 0:
+            slept_any = True
+        if not quiet:
+            if res.returncode == 0:
+                suffix = "NVMe reset + PS4" if did_reset else "NVMe PS4"
+                print(f"[OK] {ctrl_name} (S70 BLADE, unmounted) -> {suffix}")
+            else:
+                print(f"[WARN] {ctrl_name} PS4 failed: {res.stderr.strip()}", file=sys.stderr)
+    return "slept" if slept_any else "failed"
+
+
+def wake_s70_ps0(quiet: bool = False) -> bool:
+    if not shutil.which("nvme"):
+        return False
+    ok = False
+    for ctrl_name, _ in find_s70_nvme_ctrls():
+        res = subprocess.run(
+            ["nvme", "set-feature", f"/dev/{ctrl_name}", "-f", "0x02", "-V", "0"],
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode == 0:
+            ok = True
+            if not quiet:
+                print(f"[OK] {ctrl_name} (S70 BLADE) -> NVMe PS0 (awake)")
+        elif not quiet:
+            print(f"[WARN] {ctrl_name} wake failed: {res.stderr.strip()}", file=sys.stderr)
+    return ok
+
+
+def format_s70_status() -> str:
+    ctrls = find_s70_nvme_ctrls()
+    if not ctrls:
+        return "not found"
+    ud_st = "active" if is_udisks2_active() else "inactive"
+    parts: list[str] = []
+    for name, ctrl in ctrls:
+        mounted = "mounted" if is_nvme_ctrl_mounted(name) else ("busy" if is_nvme_ctrl_busy(name) else "unmounted")
+        dev = ctrl / "device"
+        st = read_text(dev / "power_state")
+        l12 = read_text(dev / "link/l1_2_aspm")
+        parts.append(f"{name} ({mounted}, state={st}, L1.2={l12}, udisks2={ud_st})")
+    return "; ".join(parts)
+
+
+def cmd_s70(action: str, force: bool = False) -> None:
+    if action == "status":
+        ctrls = find_s70_nvme_ctrls()
+        print("=== S70 BLADE (InnoGrit IG5236) Power Status (no-wake) ===")
+        if not ctrls:
+            print("  Controller    : not found")
+            return
+        for name, ctrl in ctrls:
+            dev = ctrl / "device"
+            model = read_text(ctrl / "model")
+            pci = dev.resolve().name if dev.exists() else "N/A"
+            mounted = "mounted" if is_nvme_ctrl_mounted(name) else ("busy" if is_nvme_ctrl_busy(name) else "unmounted")
+            st = read_text(dev / "power_state")
+            l12 = read_text(dev / "link/l1_2_aspm")
+            print(f"  Controller    : {name} ({model}, PCI {pci})")
+            print(f"  State         : {mounted} | PCI={st} | L1.2={l12}")
+        ud_active = is_udisks2_active()
+        gui = find_active_udisks_gui_clients()
+        jobs = has_active_udisks_jobs() if ud_active else False
+        blockers = get_s70_sleep_blockers(include_gui=True)
+        print(f"  udisks2.svc   : {'active (may wake S70!)' if ud_active else 'inactive (clean)'}")
+        print(f"  GUI clients   : {', '.join(gui) if gui else 'none'}")
+        print(f"  udisks2 jobs  : {'active' if jobs else 'none'}")
+        print(f"  Auto-sleep    : {'blocked (' + '; '.join(blockers) + ')' if blockers else 'ready / idle'}")
+        return
+
+    ensure_root()
+    if action == "sleep":
+        sleep_unmounted_s70_ps4(quiet=False, reset=True, stop_udisks="force" if force else "if-idle")
+    elif action == "wake":
+        wake_s70_ps0(quiet=False)
+
+
+# ---------------------------------------------------------------------------
+# CPU frequencies, cores & Intel RAPL
+# ---------------------------------------------------------------------------
+
+def _sorted_cpufreq_policies() -> list[Path]:
+    policies = [Path(p) for p in glob.glob("/sys/devices/system/cpu/cpufreq/policy*")]
+
+    def _key(p: Path) -> int:
+        m = re.search(r"(\d+)$", p.name)
+        return int(m.group(1)) if m else 9999
+
+    return sorted(policies, key=_key)
+
+
+def _clamped_policies(policies: list[Path]) -> list[tuple[Path, str, str]]:
+    clamped: list[tuple[Path, str, str]] = []
+    for p in policies:
+        max_f = read_text(p / "cpuinfo_max_freq", "")
+        cur_max = read_text(p / "scaling_max_freq", "")
+        if max_f.isdigit() and cur_max.isdigit() and int(cur_max) < int(max_f):
+            clamped.append((p, max_f, cur_max))
+    return clamped
+
+
+def unclamp_freqs_if_turbo_on(quiet: bool = False, wait_for_turbo: bool = False) -> bool:
+    """Fix kernel 7.3 intel_pstate quirk & TLP D-Bus race where scaling_max_freq stays latched at 2.6/1.9GHz."""
+    if wait_for_turbo:
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline:
+            no_turbo = read_text(INTEL_PSTATE / "no_turbo")
+            max_pct = read_text(INTEL_PSTATE / "max_perf_pct", "0")
+            if no_turbo == "0" and max_pct.isdigit() and int(max_pct) >= 90:
+                break
+            if read_tlp_profile() == "power-saver":
+                return False
+            time.sleep(0.1)
+
+    if read_text(INTEL_PSTATE / "no_turbo") != "0":
+        return False
+
+    policies = _sorted_cpufreq_policies()
+    if not policies:
+        return False
+
+    remaining = _clamped_policies(policies)
+    if not remaining:
+        return False
+
+    changed = False
+    backoffs = (0.15, 0.25, 0.4, 0.6, 1.0)
+    for attempt in range(len(backoffs) + 1):
+        if read_text(INTEL_PSTATE / "no_turbo") != "0":
+            return False
+
+        if attempt == 2:
+            max_pct = read_text(INTEL_PSTATE / "max_perf_pct", "0")
+            if max_pct.isdigit() and int(max_pct) >= 90:
+                try:
+                    write_text(INTEL_PSTATE / "no_turbo", "1")
+                    time.sleep(0.05)
+                    write_text(INTEL_PSTATE / "no_turbo", "0")
+                    time.sleep(0.05)
+                except OSError:
+                    pass
+
+        for p, max_f, _ in remaining:
+            try:
+                write_text(p / "scaling_max_freq", max_f)
+                changed = True
+            except OSError:
+                pass
+
+        remaining = _clamped_policies(policies)
+        if not remaining:
+            break
+        if attempt < len(backoffs):
+            time.sleep(backoffs[attempt])
+
+    if not quiet:
+        p0 = read_text(Path("/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq"))
+        p4 = read_text(Path("/sys/devices/system/cpu/cpufreq/policy4/scaling_max_freq"))
+        e12 = read_text(Path("/sys/devices/system/cpu/cpufreq/policy12/scaling_max_freq"))
+        if not remaining and changed:
+            print(f"[OK] Unclamped scaling_max_freq -> P0={p0} / P4={p4} / E12={e12} kHz")
+        elif remaining:
+            print(
+                f"[WARN] scaling_max_freq still clamped ({len(remaining)}/{len(policies)} policies): "
+                f"P0={p0} / P4={p4} / E12={e12} kHz",
+                file=sys.stderr,
+            )
+    return changed and not remaining
+
+
+def expand_cpu_list(spec: str) -> list[int]:
+    cpus: list[int] = []
+    for part in spec.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            a, b = part.split("-", 1)
+            cpus.extend(range(int(a), int(b) + 1))
+        else:
+            cpus.append(int(part))
+    return sorted(set(cpus))
+
+
+def detect_cpu_sets() -> dict[str, str]:
+    p_raw = read_text(Path("/sys/devices/cpu_core/cpus"), "")
+    e_raw = read_text(Path("/sys/devices/cpu_atom/cpus"), "")
+    if not p_raw or not e_raw:
+        return {"all": "", "ecores": "12-19", "2p8e": "0,2,12-19"}
+
+    p_cpus = expand_cpu_list(p_raw)
+    e_cpus = expand_cpu_list(e_raw)
+
+    p_phys_first: list[int] = []
+    seen_p_cores: set[str] = set()
+    for cpu_id in p_cpus:
+        sib = read_text(Path(f"/sys/devices/system/cpu/cpu{cpu_id}/topology/thread_siblings_list"), str(cpu_id))
+        if sib not in seen_p_cores:
+            seen_p_cores.add(sib)
+            p_phys_first.append(cpu_id)
+
+    def compact(nums: list[int]) -> str:
+        nums = sorted(set(nums))
+        ranges: list[str] = []
+        start = prev = nums[0]
+        for n in nums[1:]:
+            if n == prev + 1:
+                prev = n
+            else:
+                ranges.append(f"{start}-{prev}" if start != prev else str(start))
+                start = prev = n
+        ranges.append(f"{start}-{prev}" if start != prev else str(start))
+        return ",".join(ranges)
+
+    return {
+        "all": "",
+        "ecores": compact(e_cpus),
+        "2p8e": compact(p_phys_first[:2] + e_cpus),
+    }
+
+
+def get_cores_status() -> str:
+    if not shutil.which("systemctl"):
+        return "N/A"
+    res = subprocess.run(
+        ["systemctl", "show", "-p", "AllowedCPUs", "--value", "user.slice"],
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode != 0:
+        return "N/A"
+    val = res.stdout.strip()
+    if not val:
+        return "all (unrestricted)"
+    sets = detect_cpu_sets()
+    if val == sets["ecores"]:
+        return f"{val} (ecores)"
+    if val == sets["2p8e"]:
+        return f"{val} (2p8e)"
+    return val
+
+
+def set_cores_mode(mode: str, quiet: bool = False) -> None:
+    if not shutil.which("systemctl"):
+        sys.exit("Error: systemctl not found.")
+    sets = detect_cpu_sets()
+    cpuset = sets[mode]
+    res = subprocess.run(
+        ["systemctl", "set-property", "--runtime", "user.slice", f"AllowedCPUs={cpuset}"],
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode != 0:
+        sys.exit(f"Error setting user.slice AllowedCPUs={cpuset}: {res.stderr.strip()}")
+    if mode in ("all", "2p8e"):
+        unclamp_freqs_if_turbo_on(quiet=quiet, wait_for_turbo=True)
+    if not quiet:
+        label = "all (unrestricted)" if not cpuset else f"{cpuset} ({mode})"
+        print(f"[OK] user.slice AllowedCPUs -> {label}")
+
+
+def read_rapl_watts() -> tuple[int | None, int | None, int | None, int | None]:
+    def _read_w(base: Path, fname: str) -> int | None:
+        raw = read_text(base / fname, "")
+        return int(raw) // 1_000_000 if raw.isdigit() else None
+
+    p1 = _read_w(RAPL_PKG, "constraint_0_power_limit_uw")
+    p2 = _read_w(RAPL_PKG, "constraint_1_power_limit_uw")
+    m1 = _read_w(RAPL_MMIO, "constraint_0_power_limit_uw") if RAPL_MMIO.is_dir() else None
+    m2 = _read_w(RAPL_MMIO, "constraint_1_power_limit_uw") if RAPL_MMIO.is_dir() else None
+    return p1, p2, m1, m2
+
+
+def snapshot_stock_rapl_if_uncapped() -> None:
+    """Save current uncapped RAPL limits before entering `low` mode so exit restores cleanly."""
+    p1, p2, m1, m2 = read_rapl_watts()
+    if p1 is not None and p1 >= 45:
+        update_state(saved_rapl={"pkg": [p1, p2], "mmio": [m1, m2]})
+
+
+def set_rapl(pl1_w: int, pl2_w: int | None = None, quiet: bool = False) -> None:
+    if not RAPL_PKG.is_dir():
+        if not quiet:
+            sys.exit("Error: intel-rapl:0 not found.")
+        return
+    if not (10 <= pl1_w <= 125):
+        sys.exit("Error: RAPL PL1 must be between 10 and 125 W.")
+    write_text(RAPL_PKG / "constraint_0_power_limit_uw", str(pl1_w * 1_000_000))
+    if RAPL_MMIO.is_dir():
+        try:
+            write_text(RAPL_MMIO / "constraint_0_power_limit_uw", str(pl1_w * 1_000_000))
+        except OSError:
+            pass
+    if pl2_w is not None:
+        if not (pl1_w <= pl2_w <= 165):
+            sys.exit(f"Error: RAPL PL2 must be between {pl1_w} and 165 W.")
+        write_text(RAPL_PKG / "constraint_1_power_limit_uw", str(pl2_w * 1_000_000))
+        if RAPL_MMIO.is_dir():
+            try:
+                write_text(RAPL_MMIO / "constraint_1_power_limit_uw", str(pl2_w * 1_000_000))
+            except OSError:
+                pass
+    if not quiet:
+        if pl2_w is not None:
+            print(f"[OK] Intel RAPL -> PL1={pl1_w} W, PL2={pl2_w} W (MSR + MMIO)")
+        else:
+            print(f"[OK] Intel RAPL -> PL1={pl1_w} W (MSR + MMIO)")
+
+
+def restore_rapl_if_clamped(target_mode: str, quiet: bool = False) -> None:
+    """Restore RAPL MSR/MMIO when leaving `low` if EC did not raise BOTH PL1 and PL2."""
+    p1, p2, m1, m2 = read_rapl_watts()
+    need_pkg = (p1 is not None and p1 < 45) or (p2 is not None and p2 < 45)
+    need_mmio = (m1 is not None and m1 < 45) or (m2 is not None and (m2 < 45 or (m1 is not None and m2 < m1)))
+    if not (need_pkg or need_mmio):
+        return
+
+    saved = load_state().get("saved_rapl")
+    fb_pl1, fb_pl2 = STOCK_RAPL_FALLBACK.get(target_mode, (65, 125))
+    pkg_pl1, pkg_pl2 = fb_pl1, fb_pl2
+    mmio_pl1, mmio_pl2 = fb_pl1, fb_pl2
+
+    if isinstance(saved, dict):
+        pkg_vals = saved.get("pkg")
+        if isinstance(pkg_vals, list) and len(pkg_vals) == 2 and isinstance(pkg_vals[0], int) and pkg_vals[0] >= 45:
+            pkg_pl1 = pkg_vals[0]
+            pkg_pl2 = pkg_vals[1] if isinstance(pkg_vals[1], int) and pkg_vals[1] >= max(pkg_pl1, 45) else fb_pl2
+        mmio_vals = saved.get("mmio")
+        if isinstance(mmio_vals, list) and len(mmio_vals) == 2 and isinstance(mmio_vals[0], int) and mmio_vals[0] >= 45:
+            mmio_pl1 = mmio_vals[0]
+            mmio_pl2 = mmio_vals[1] if isinstance(mmio_vals[1], int) and mmio_vals[1] >= max(mmio_pl1, 45) else fb_pl2
+
+    # If EC already wrote a valid MMIO PL1 (>=45W) for the new profile (e.g. 55W in balanced),
+    # keep EC's PL1 and only restore MMIO PL2 if it stayed latched from `low` (20W).
+    if m1 is not None and m1 >= 45:
+        mmio_pl1 = m1
+        if mmio_pl2 < mmio_pl1:
+            mmio_pl2 = max(fb_pl2, mmio_pl1)
+
+    if need_pkg and RAPL_PKG.is_dir():
+        try:
+            write_text(RAPL_PKG / "constraint_0_power_limit_uw", str(pkg_pl1 * 1_000_000))
+            write_text(RAPL_PKG / "constraint_1_power_limit_uw", str(pkg_pl2 * 1_000_000))
+        except OSError:
+            pass
+    if need_mmio and RAPL_MMIO.is_dir():
+        try:
+            write_text(RAPL_MMIO / "constraint_0_power_limit_uw", str(mmio_pl1 * 1_000_000))
+            write_text(RAPL_MMIO / "constraint_1_power_limit_uw", str(mmio_pl2 * 1_000_000))
+        except OSError:
+            pass
+    if not quiet:
+        print(f"[OK] Intel RAPL restored -> MSR {pkg_pl1}/{pkg_pl2} W (MMIO {mmio_pl1}/{mmio_pl2} W)")
+
+
+# ---------------------------------------------------------------------------
+# TLP, Lenovo EC / WMI, nvidia-powerd & Battery
+# ---------------------------------------------------------------------------
+
+def _is_tlp_running() -> bool:
+    if TLP_LOCK_FILE.exists():
+        return True
+    for p in Path("/proc").iterdir():
+        if not p.name.isdigit():
+            continue
+        try:
+            if (p / "comm").read_text().strip() == "tlp":
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def wait_for_tlp_settle(timeout_s: float = 2.5) -> None:
+    deadline = time.monotonic() + timeout_s
+    time.sleep(0.15)
+    while time.monotonic() < deadline and _is_tlp_running():
+        time.sleep(0.05)
+
+
+def set_tlp_profile(profile: str, wait_settle: bool = True, quiet: bool = False) -> bool:
+    cur = read_tlp_profile()
+    if cur == profile:
+        if not quiet:
+            print(f"[OK] TLP profile already {profile}")
+        return False
+    expected_mode = TLP_TO_MODE.get(profile)
+    if expected_mode:
+        mark_ec_echo(MODE_TO_EC[expected_mode], 3.0)
+    if shutil.which("tlpctl"):
+        res = subprocess.run(["tlpctl", "set", profile], capture_output=True, text=True)
+        if res.returncode == 0:
+            if not quiet:
+                print(f"[OK] TLP profile (tlpctl) -> {profile}")
+            if wait_settle:
+                wait_for_tlp_settle()
+            return True
+        if not quiet:
+            print(f"[WARN] tlpctl set {profile} failed ({res.stderr.strip()}), trying tlp CLI...", file=sys.stderr)
+    if shutil.which("tlp"):
+        res = subprocess.run(["tlp", profile], capture_output=True, text=True)
+        if res.returncode == 0:
+            if not quiet:
+                print(f"[OK] TLP profile (tlp) -> {profile}")
+            return True
+    return False
+
+
+def set_nvidia_powerd(enable: bool, quiet: bool = False, allow_on_battery: bool = False) -> None:
+    """Start or stop nvidia-powerd.service (lifts RTX 5060 Mobile 45 W VBIOS cap to cTGP).
+
+    Automatic mode/TDP calls never start nvidia-powerd on battery to avoid ~1.4% CPU drain.
+    """
+    if not shutil.which("systemctl"):
+        return
+    if enable and not allow_on_battery and not is_on_ac():
+        enable = False
+    state = get_service_state(NVIDIA_POWERD_SERVICE)
+    if enable:
+        if not NVIDIA_POWERD_DROPIN.exists() and not quiet:
+            print(
+                f"[WARN] {NVIDIA_POWERD_DROPIN} missing: nvidia-powerd AutoFL may clamp CPU scaling_max_freq!",
+                file=sys.stderr,
+            )
+        if state != "active":
+            res = subprocess.run(["systemctl", "start", NVIDIA_POWERD_SERVICE], capture_output=True, text=True)
+            if res.returncode == 0:
+                if not quiet:
+                    print("[OK] nvidia-powerd.service -> started (GPU cTGP > 45 W unlocked)")
+            elif not quiet:
+                print(f"[WARN] Failed to start {NVIDIA_POWERD_SERVICE}: {res.stderr.strip()}", file=sys.stderr)
+        elif not quiet:
+            print("[OK] nvidia-powerd.service already active (GPU cTGP > 45 W unlocked)")
+    else:
+        if state == "active":
+            res = subprocess.run(["systemctl", "stop", NVIDIA_POWERD_SERVICE], capture_output=True, text=True)
+            if res.returncode == 0:
+                if not quiet:
+                    print("[OK] nvidia-powerd.service -> stopped (0% background CPU)")
+            elif not quiet:
+                print(f"[WARN] Failed to stop {NVIDIA_POWERD_SERVICE}: {res.stderr.strip()}", file=sys.stderr)
+
+
+def find_platform_profile_dir() -> Path | None:
+    candidates = sorted(glob.glob("/sys/class/platform-profile/platform-profile-*"))
+    for c in candidates:
+        p = Path(c)
+        if read_text(p / "name") == "lenovo-wmi-gamezone":
+            return p
+    return Path(candidates[0]) if candidates else None
+
+
+def get_wmi_attr_info(attr_name: str) -> dict[str, object]:
+    d = WMI_OTHER_DIR / attr_name
+    return {
+        "exists": d.is_dir(),
+        "cur": read_text(d / "current_value"),
+        "min": read_text(d / "min_value"),
+        "max": read_text(d / "max_value"),
+        "def": read_text(d / "default_value"),
+    }
+
+
+def set_ec_profile(profile_name: str, quiet: bool = False) -> None:
+    pdir = find_platform_profile_dir()
+    if not pdir:
+        sys.exit("Error: /sys/class/platform-profile not found.")
+    choices = read_text(pdir / "choices").split()
+    if profile_name not in choices:
+        sys.exit(f"Error: EC profile '{profile_name}' not in available choices: {', '.join(choices)}")
+    mark_ec_echo(profile_name, 3.0)
+    write_text(pdir / "profile", profile_name)
+    if not quiet:
+        print(f"[OK] Lenovo EC profile ({read_text(pdir / 'name')}) -> {profile_name}")
+
+
+def set_wmi_values(values: dict[str, int], quiet: bool = False) -> None:
+    if not WMI_OTHER_DIR.is_dir():
+        sys.exit("Error: lenovo-wmi-other-0 firmware attributes not found.")
+    pdir = find_platform_profile_dir()
+    if pdir and read_text(pdir / "profile") != "custom":
+        set_ec_profile("custom", quiet=quiet)
+    for key, val in values.items():
+        attr_name, label = ATTR_MAP[key]
+        info = get_wmi_attr_info(attr_name)
+        if not info["exists"]:
+            if not quiet:
+                print(f"[WARN] Attribute {attr_name} not available on this firmware, skipping.")
+            continue
+        min_v = int(str(info["min"]))
+        max_v = int(str(info["max"]))
+        if not (min_v <= val <= max_v):
+            sys.exit(f"Error: {key} ({attr_name})={val} out of range [{min_v}..{max_v}]")
+        write_text(WMI_OTHER_DIR / attr_name / "current_value", str(val))
+        new_val = read_text(WMI_OTHER_DIR / attr_name / "current_value")
+        if not quiet:
+            print(f"[OK] {label}: {new_val} (range {min_v}..{max_v})")
+
+
+def set_battery_mode(mode: str) -> None:
+    charge_types = BAT_DIR / "charge_types"
+    if not charge_types.exists():
+        sys.exit("Error: /sys/class/power_supply/BAT1/charge_types not found.")
+    mapping = {
+        "conservation": "Long_Life",
+        "long_life": "Long_Life",
+        "full": "Standard",
+        "standard": "Standard",
+        "fast": "Fast",
+    }
+    write_text(charge_types, mapping[mode])
+    print(f"[OK] Battery charge_types -> {read_text(charge_types)}")
+
+
+# ---------------------------------------------------------------------------
+# Layer 2: Unified Mode Sync & Custom TDP Layer
+# ---------------------------------------------------------------------------
+
+def sync_for_mode(
+    mode: str,
+    quiet: bool = False,
+    clear_tdp: bool = True,
+    sleep_s70: bool = False,
+) -> None:
+    """Apply complete hardware stack matching a top-level mode (`low`, `balanced`, `performance`)."""
+    mode = normalize_mode(mode)
+    mark_ec_echo(MODE_TO_EC[mode], 3.0)
+    # Let async `tlp` finish writing platform_profile / pcie_aspm before we enforce ASPM & RAPL
+    wait_for_tlp_settle(timeout_s=2.0)
+
+    if mode == "low":
+        snapshot_stock_rapl_if_uncapped()
+        set_cores_mode("ecores", quiet=quiet)
+        set_rapl(*LOW_RAPL_WATTS, quiet=quiet)
+        apply_xhci_ltr("ignore", quiet=quiet)
+        apply_r8169_aspm(quiet=quiet)
+        if sleep_s70 or is_udisks2_active():
+            sleep_unmounted_s70_ps4(quiet=quiet)
+        set_nvidia_powerd(False, quiet=quiet)
+    elif mode == "performance":
+        set_cores_mode("all", quiet=quiet)
+        restore_rapl_if_clamped("performance", quiet=quiet)
+        apply_xhci_ltr("auto", quiet=quiet)
+        apply_r8169_aspm(quiet=quiet)
+        if sleep_s70 or is_udisks2_active():
+            sleep_unmounted_s70_ps4(quiet=quiet)
+        set_nvidia_powerd(True, quiet=quiet)
+    else:  # balanced
+        set_cores_mode("all", quiet=quiet)
+        restore_rapl_if_clamped("balanced", quiet=quiet)
+        apply_xhci_ltr("auto", quiet=quiet)
+        apply_r8169_aspm(quiet=quiet)
+        if sleep_s70 or is_udisks2_active():
+            sleep_unmounted_s70_ps4(quiet=quiet)
+        set_nvidia_powerd(False, quiet=quiet)
+
+    if clear_tdp:
+        update_state(mode=mode, tdp=None, tdp_desc=None, rapl_override=None)
+    else:
+        update_state(mode=mode)
+    push_noctalia_refresh()
+
+
+def cmd_sync(target: str = "auto", quiet: bool = False) -> None:
+    if target == "auto":
+        tlp_prof = read_tlp_profile()
+        if tlp_prof in TLP_TO_MODE:
+            mode = TLP_TO_MODE[tlp_prof]
+        else:
+            mode = "balanced" if is_on_ac() else "low"
+    elif target in ("ac", "bat"):
+        mode = "balanced" if target == "ac" else "low"
+    else:
+        mode = normalize_mode(target)
+    sync_for_mode(mode, quiet=quiet, sleep_s70=True)
+
+
+def cmd_mode(target: str | None = None, notify: bool = True) -> None:
+    """Rootless top-level mode switcher (`low` / `balanced` / `performance` / `cycle`)."""
+    cur_mode = read_current_mode()
+    if target is None:
+        tlp_prof = read_tlp_profile() or "N/A"
+        tdp_name = load_state().get("tdp")
+        print(f"Active mode : {cur_mode} (TLP: {tlp_prof})")
+        if tdp_name:
+            print(f"TDP override: {tdp_name}")
+        return
+
+    if not shutil.which("tlpctl"):
+        sys.exit("Error: tlpctl not found.")
+
+    if target == "cycle":
+        idx = MODE_ORDER.index(cur_mode) if cur_mode in MODE_ORDER else 0
+        nxt_mode = MODE_ORDER[(idx + 1) % len(MODE_ORDER)]
+    else:
+        nxt_mode = normalize_mode(target)
+
+    tlp_target = MODE_TO_TLP[nxt_mode]
+    cur_tlp = read_tlp_profile()
+    ec_dir = find_platform_profile_dir()
+    ec_cur = read_text(ec_dir / "profile", "") if ec_dir else ""
+
+    if cur_tlp == tlp_target and ec_cur != "custom":
+        title, desc, icon = MODE_META[nxt_mode]
+        print(f"[OK] Mode already {nxt_mode} ({desc})")
+        if notify:
+            show_power_osd(nxt_mode, title, desc, icon)
+        push_noctalia_refresh()
+        return
+
+    title, desc, icon = MODE_META[nxt_mode]
+    push_noctalia_mode(nxt_mode)
+    if notify:
+        show_power_osd(nxt_mode, title, desc, icon)
+
+    res = subprocess.run(["tlpctl", "set", tlp_target], capture_output=True, text=True)
+    if res.returncode != 0:
+        sys.exit(f"Error switching mode via tlpctl: {res.stderr.strip() or res.stdout.strip()}")
+
+    # If user was on `performance` + custom TDP and explicitly chose `mode performance`,
+    # TLP saw no change so reset custom TDP back to stock EC performance.
+    if cur_tlp == tlp_target and ec_cur == "custom":
+        subprocess.run([sys.executable, os.path.realpath(__file__), "tdp", "stock", "--no-notify"], check=False)
+
+    print(f"[OK] Mode -> {nxt_mode} (TLP: {tlp_target}; {desc})")
+    push_noctalia_refresh()
+
+
+def cmd_tdp_apply(
+    preset_name: str,
+    notify: bool = True,
+    from_fnq: bool = False,
+    sleep_s70: bool = False,
+) -> None:
+    cfg = TDP_PRESETS[preset_name]
+    base_mode = str(cfg["base_mode"])
+    tlp_target = MODE_TO_TLP[base_mode]
+
+    if not is_on_ac():
+        print("[WARN] Running on battery: WMI AC TDP presets are designed for AC power (nvidia-powerd stays OFF).", file=sys.stderr)
+
+    print(f"Applying custom TDP mode '{preset_name}': {cfg['desc']}")
+    if not from_fnq:
+        set_last_tdp_preset(preset_name)
+    push_noctalia_mode(preset_name)
+    if notify:
+        show_power_osd(preset_name, f"Custom · {preset_name}", cfg["desc"], "power-profile-performance-symbolic")
+
+    mark_watch_suppress(5.0, expected_ec="custom")
+    set_tlp_profile(tlp_target, wait_settle=True)
+
+    # Ensure clean base CPU/hardware state without touching EC back away from custom
+    set_cores_mode("all")
+    restore_rapl_if_clamped(base_mode)
+    apply_xhci_ltr("auto")
+    apply_r8169_aspm()
+    if sleep_s70 or is_udisks2_active():
+        sleep_unmounted_s70_ps4()
+
+    set_ec_profile("custom")
+    set_wmi_values(cfg["wmi"])
+
+    # Verify EC wasn't overwritten by async TLP
+    pdir = find_platform_profile_dir()
+    if pdir and read_text(pdir / "profile") != "custom":
+        set_ec_profile("custom")
+        set_wmi_values(cfg["wmi"])
+
+    set_nvidia_powerd(bool(cfg.get("powerd", False)))
+    update_state(mode=base_mode, tdp=preset_name, tdp_desc=cfg["desc"], rapl_override=None)
+    push_noctalia_refresh()
+
+
+def cmd_tdp_stock(notify: bool = True) -> None:
+    cur_mode = read_current_mode()
+    ec_target = MODE_TO_EC[cur_mode]
+    print(f"Resetting custom TDP -> stock '{cur_mode}' (EC: {ec_target})")
+    if notify:
+        title, desc, icon = MODE_META[cur_mode]
+        show_power_osd(cur_mode, f"{title} (stock)", desc, icon)
+    mark_watch_suppress(3.0, expected_ec=ec_target)
+    set_ec_profile(ec_target)
+    sync_for_mode(cur_mode, quiet=False, clear_tdp=True, sleep_s70=False)
+
+
+# ---------------------------------------------------------------------------
+# UI proxy (Hyprland + PipeWire via hypr-power-mode)
+# ---------------------------------------------------------------------------
+
+def find_hypr_power_mode() -> str | None:
+    candidates = [
+        Path.home() / ".local/bin/hypr-power-mode",
+        Path("/usr/local/bin/hypr-power-mode"),
+    ]
+    for p in candidates:
+        if p.exists() and os.access(p, os.X_OK):
+            return str(p)
+    return shutil.which("hypr-power-mode")
+
+
+def cmd_ui(action: str) -> None:
+    exe = find_hypr_power_mode()
+    if not exe:
+        sys.exit("Error: hypr-power-mode not found in ~/.local/bin or PATH.")
+    res = subprocess.run([exe, action], check=False)
+    if res.returncode != 0:
+        sys.exit(res.returncode)
+
+
+# ---------------------------------------------------------------------------
+# Zero-polling System Daemon (`loq-power watch`)
+# ---------------------------------------------------------------------------
+
+def cmd_watch() -> None:
+    """Zero-polling daemon synchronizing:
+      1. `tlp-pd` D-Bus ActiveProfile (Noctalia UI / tlpctl / SUPER+SHIFT+P / TLP AC<->BAT)
+      2. Lenovo EC platform_profile `POLLPRI` notifications (hardware `Fn+Q` -> OS/TLP/Noctalia sync!)
+      3. `UDisks2` start / SMART probes on S70 BLADE (deferred idle auto-sleep to NVMe PS4)
+    """
+    stop = False
+
+    def handle_signal(_signum: int, _frame: object) -> None:
+        nonlocal stop
+        stop = True
+
+    sig_r, sig_w = os.pipe()
+    os.set_blocking(sig_r, False)
+    os.set_blocking(sig_w, False)
+    old_wakeup_fd = signal.set_wakeup_fd(sig_w, warn_on_full_buffer=False)
+    signal.signal(signal.SIGTERM, handle_signal)
+    signal.signal(signal.SIGINT, handle_signal)
+
+    # Initial sync on daemon startup
+    cmd_sync("auto", quiet=False)
+    sys.stdout.flush()
+
+    if not shutil.which("gdbus"):
+        print("[loq-power] warning: gdbus not found; watch cannot listen to D-Bus.", file=sys.stderr, flush=True)
+        signal.set_wakeup_fd(old_wakeup_fd)
+        os.close(sig_r)
+        os.close(sig_w)
+        return
+
+    proc = subprocess.Popen(
+        ["gdbus", "monitor", "--system", "--dest", DBUS_DEST, "--object-path", DBUS_PATH],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        bufsize=0,
+    )
+    assert proc.stdout is not None
+    os.set_blocking(proc.stdout.fileno(), False)
+
+    udisks_proc: subprocess.Popen[bytes] | None = None
+    if shutil.which("dbus-monitor"):
+        udisks_cmd = [
+            "dbus-monitor",
+            "--system",
+            f"type='signal',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='{UDISKS_DEST}'",
+            "type='signal',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',arg0='org.freedesktop.UDisks2.NVMe.Controller'",
+        ]
+        udisks_proc = subprocess.Popen(
+            udisks_cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            bufsize=0,
+        )
+        assert udisks_proc.stdout is not None
+        os.set_blocking(udisks_proc.stdout.fileno(), False)
+    else:
+        print("[loq-power] warning: dbus-monitor not found; S70 UDisks2 watcher disabled.", file=sys.stderr, flush=True)
+
+    # Open Lenovo EC platform_profile sysfs file for zero-polling POLLPRI (Fn+Q)
+    ec_fd: int | None = None
+    last_ec_prof = ""
+    pdir = find_platform_profile_dir()
+    if pdir and (pdir / "profile").exists():
+        try:
+            ec_fd = os.open(str(pdir / "profile"), os.O_RDONLY)
+            last_ec_prof = os.read(ec_fd, 64).decode("utf-8", errors="ignore").strip()
+            print(f"[loq-power] Watching Lenovo EC platform_profile ({pdir.name}, initial={last_ec_prof}) for Fn+Q sync.", flush=True)
+        except OSError as exc:
+            print(f"[loq-power] warning: cannot watch EC platform_profile: {exc}", file=sys.stderr, flush=True)
+            ec_fd = None
+
+    poller = select.poll()
+    poller.register(sig_r, select.POLLIN)
+    dbus_fd = proc.stdout.fileno()
+    poller.register(dbus_fd, select.POLLIN)
+    udisks_fd = udisks_proc.stdout.fileno() if (udisks_proc is not None and udisks_proc.stdout is not None) else None
+    if udisks_fd is not None:
+        poller.register(udisks_fd, select.POLLIN)
+    if ec_fd is not None:
+        poller.register(ec_fd, select.POLLPRI | select.POLLERR)
+
+    profile_re = re.compile(r"'ActiveProfile':\s*<'([^']+)'>")
+    dbus_path_re = re.compile(r"\bpath=([^;\s]+)")
+    dbus_str_re = re.compile(r'string "([^"]*)"')
+    s70_tokens = get_s70_udisks_tokens()
+
+    dbus_buf = ""
+    udisks_buf = ""
+    ev_type: str | None = None
+    ev_path = ""
+    ev_strings: list[str] = []
+
+    def drain_lines(fd: int, buf: str) -> tuple[list[str], str, bool]:
+        eof = False
+        chunks: list[bytes] = []
+        while True:
+            try:
+                data = os.read(fd, 4096)
+            except BlockingIOError:
+                break
+            if not data:
+                eof = True
+                break
+            chunks.append(data)
+        if chunks:
+            buf += b"".join(chunks).decode("utf-8", errors="replace")
+        if "\n" in buf:
+            parts = buf.split("\n")
+            return parts[:-1], parts[-1], eof
+        return [], buf, eof
+
+    # Debounced Fn+Q EC state machine (collapses rapid Fn+Q+Q+Q taps into 1 final switch)
+    ec_pending_profile: str | None = None
+    ec_ready_at = 0.0
+
+    def read_live_ec() -> str:
+        if ec_fd is None:
+            return ""
+        try:
+            os.lseek(ec_fd, 0, os.SEEK_SET)
+            return os.read(ec_fd, 64).decode("utf-8", errors="ignore").strip()
+        except OSError:
+            return ""
+
+    # Deferred S70 auto-sleep state machine (0 wakeups/s when s70_pending_sleep is False)
+    s70_pending_sleep = bool(find_s70_nvme_ctrls()) and is_udisks2_active()
+    s70_ready_at = time.monotonic() + S70_AUTO_SLEEP_DELAY_S if s70_pending_sleep else 0.0
+    s70_last_defer_msg = ""
+    s70_recent_sleeps: list[float] = []
+    s70_backoff_until = 0.0
+
+    def arm_s70_sleep(reason: str) -> None:
+        nonlocal s70_pending_sleep, s70_ready_at, s70_last_defer_msg
+        if not find_s70_nvme_ctrls():
+            return
+        now = time.monotonic()
+        if now < s70_backoff_until:
+            return
+        if not s70_pending_sleep:
+            print(f"[loq-power] {reason}; scheduling S70 auto-sleep once UDisks2/GUI is idle...", flush=True)
+            s70_last_defer_msg = ""
+        s70_pending_sleep = True
+        s70_ready_at = max(s70_ready_at, now + S70_AUTO_SLEEP_DELAY_S)
+
+    if s70_pending_sleep:
+        print("[loq-power] udisks2.service is active at startup; will sleep S70 once GUI/jobs are idle.", flush=True)
+
+    try:
+        while not stop:
+            now = time.monotonic()
+            deadlines: list[float] = []
+            if ec_pending_profile is not None:
+                deadlines.append(ec_ready_at)
+            if s70_pending_sleep:
+                deadlines.append(s70_ready_at)
+            timeout_ms = -1 if not deadlines else max(50, int((min(deadlines) - now) * 1000))
+
+            try:
+                events = poller.poll(timeout_ms)
+            except InterruptedError:
+                continue
+
+            for fd, mask in events:
+                if fd == sig_r:
+                    try:
+                        os.read(sig_r, 64)
+                    except BlockingIOError:
+                        pass
+                    continue
+
+                if fd == dbus_fd:
+                    lines, dbus_buf, eof = drain_lines(dbus_fd, dbus_buf)
+                    for line in lines:
+                        m = profile_re.search(line)
+                        if m:
+                            tlp_prof = m.group(1)
+                            mode = TLP_TO_MODE.get(tlp_prof, "balanced")
+                            if is_watch_suppressed():
+                                print(f"[loq-power] D-Bus ActiveProfile={tlp_prof} (suppressed: TDP apply in progress)", flush=True)
+                                continue
+                            print(f"[loq-power] D-Bus ActiveProfile -> {tlp_prof} (mode={mode}), syncing hardware...", flush=True)
+                            sync_for_mode(mode, quiet=False, clear_tdp=True, sleep_s70=False)
+                            live_ec = read_live_ec()
+                            if live_ec:
+                                expected_ecs = {MODE_TO_EC[mode]}
+                                if mode == "performance" and not is_on_ac():
+                                    # Lenovo EC firmware keeps balanced LED on battery even when OS requests performance
+                                    expected_ecs.add("balanced")
+                                # If user pressed Fn+Q mid-sync, arm debounce instead of dropping it
+                                if live_ec not in expected_ecs and live_ec != last_ec_prof:
+                                    ec_pending_profile = live_ec
+                                    ec_ready_at = time.monotonic() + EC_DEBOUNCE_S
+                                last_ec_prof = live_ec
+                            if is_udisks2_active():
+                                arm_s70_sleep("udisks2 still active after mode sync")
+                            sys.stdout.flush()
+                    if eof:
+                        stop = True
+                        break
+
+                elif ec_fd is not None and fd == ec_fd and (mask & (select.POLLPRI | select.POLLERR)):
+                    new_ec = read_live_ec()
+                    if not new_ec or new_ec == last_ec_prof:
+                        continue
+                    last_ec_prof = new_ec
+                    if is_ec_echo(new_ec):
+                        continue
+                    # Debounce rapid Fn+Q+Q+Q taps: reset 450ms timer without doing heavy work yet
+                    ec_pending_profile = new_ec
+                    ec_ready_at = time.monotonic() + EC_DEBOUNCE_S
+
+                elif udisks_fd is not None and fd == udisks_fd:
+                    lines, udisks_buf, eof = drain_lines(udisks_fd, udisks_buf)
+                    for line in lines:
+                        if line.startswith("signal "):
+                            ev_strings = []
+                            ev_path = ""
+                            if "member=NameOwnerChanged" in line:
+                                ev_type = "name_owner"
+                            elif "member=PropertiesChanged" in line:
+                                ev_type = "props"
+                                pm = dbus_path_re.search(line)
+                                ev_path = pm.group(1) if pm else ""
+                            else:
+                                ev_type = None
+                            continue
+
+                        if ev_type == "name_owner":
+                            sm = dbus_str_re.search(line)
+                            if sm:
+                                ev_strings.append(sm.group(1))
+                                if len(ev_strings) == 3:
+                                    name, _old_owner, new_owner = ev_strings
+                                    ev_type = None
+                                    if name == UDISKS_DEST and new_owner:
+                                        arm_s70_sleep("udisks2.service started (initial SMART probe)")
+                        elif ev_type == "props":
+                            if '"SmartUpdated"' in line and any(tok in ev_path for tok in s70_tokens):
+                                ev_type = None
+                                arm_s70_sleep("UDisks2 SMART poll on S70 BLADE detected")
+                    if eof:
+                        try:
+                            poller.unregister(udisks_fd)
+                        except KeyError:
+                            pass
+                        udisks_fd = None
+
+            # Handle settled Fn+Q press (450ms after the last tap)
+            if ec_pending_profile is not None and not stop:
+                now = time.monotonic()
+                if now >= ec_ready_at:
+                    final_ec = read_live_ec() or ec_pending_profile
+                    ec_pending_profile = None
+                    last_ec_prof = final_ec
+                    if is_ec_echo(final_ec):
+                        continue
+                    if final_ec == "custom":
+                        tdp_preset = get_last_tdp_preset()
+                        print(f"[loq-power] Fn+Q / EC settled -> custom; applying last TDP preset '{tdp_preset}'...", flush=True)
+                        cmd_tdp_apply(tdp_preset, notify=True, from_fnq=True, sleep_s70=False)
+                    elif final_ec in EC_TO_MODE:
+                        mapped_mode = EC_TO_MODE[final_ec]
+                        target_tlp = MODE_TO_TLP[mapped_mode]
+                        cur_tlp = read_tlp_profile()
+                        had_custom_tdp = bool(load_state().get("tdp"))
+                        if cur_tlp != target_tlp:
+                            print(f"[loq-power] Fn+Q / EC settled -> {final_ec}; syncing OS/TLP/Noctalia -> {mapped_mode} ({target_tlp})", flush=True)
+                            title, desc, icon = MODE_META[mapped_mode]
+                            push_noctalia_mode(mapped_mode)
+                            show_power_osd(mapped_mode, title, desc, icon)
+                            update_state(mode=mapped_mode, tdp=None, tdp_desc=None)
+                            set_tlp_profile(target_tlp, wait_settle=False, quiet=False)
+                        elif had_custom_tdp:
+                            # E.g. Fn+Q moved custom -> performance while TLP was already performance
+                            print(f"[loq-power] Fn+Q / EC settled -> {final_ec} (exiting custom TDP -> stock {mapped_mode})", flush=True)
+                            title, desc, icon = MODE_META[mapped_mode]
+                            push_noctalia_mode(mapped_mode)
+                            show_power_osd(mapped_mode, title, desc, icon)
+                            sync_for_mode(mapped_mode, quiet=False, clear_tdp=True, sleep_s70=False)
+
+                    # Re-check live EC in case user tapped Fn+Q again while we were applying
+                    after_ec = read_live_ec()
+                    if after_ec and after_ec != final_ec:
+                        last_ec_prof = after_ec
+                        ec_pending_profile = after_ec
+                        ec_ready_at = time.monotonic() + EC_DEBOUNCE_S
+                    sys.stdout.flush()
+
+            if s70_pending_sleep and not stop:
+                now = time.monotonic()
+                if now >= s70_ready_at:
+                    blockers = get_s70_sleep_blockers(include_gui=True)
+                    if any("busy/mounted" in b for b in blockers):
+                        print(f"[loq-power] S70 BLADE mounted/busy ({'; '.join(blockers)}); canceling auto-sleep.", flush=True)
+                        s70_pending_sleep = False
+                        s70_last_defer_msg = ""
+                    elif blockers:
+                        msg = "; ".join(blockers)
+                        if msg != s70_last_defer_msg:
+                            print(f"[loq-power] S70 auto-sleep waiting ({msg})...", flush=True)
+                            s70_last_defer_msg = msg
+                        s70_ready_at = now + S70_POLL_INTERVAL_S
+                    else:
+                        s70_recent_sleeps = [t for t in s70_recent_sleeps if now - t < S70_CIRCUIT_WINDOW_S]
+                        if len(s70_recent_sleeps) >= S70_CIRCUIT_MAX_ATTEMPTS:
+                            s70_backoff_until = now + S70_CIRCUIT_BACKOFF_S
+                            s70_pending_sleep = False
+                            print(
+                                f"[loq-power] WARN: udisks2 kept respawning ({S70_CIRCUIT_MAX_ATTEMPTS}x in "
+                                f"{int(S70_CIRCUIT_WINDOW_S)}s); pausing S70 auto-sleep for {int(S70_CIRCUIT_BACKOFF_S)}s.",
+                                flush=True,
+                            )
+                        else:
+                            print("[loq-power] UDisks2/GUI idle -> stopping udisks2 stack & sleeping S70 BLADE...", flush=True)
+                            result = sleep_unmounted_s70_ps4(quiet=False, reset=True, stop_udisks="if-idle")
+                            if result == "deferred":
+                                s70_ready_at = time.monotonic() + S70_POLL_INTERVAL_S
+                            else:
+                                s70_recent_sleeps.append(time.monotonic())
+                                s70_pending_sleep = False
+                                s70_last_defer_msg = ""
+                            sys.stdout.flush()
+    finally:
+        signal.set_wakeup_fd(old_wakeup_fd)
+        os.close(sig_r)
+        os.close(sig_w)
+        if ec_fd is not None:
+            os.close(ec_fd)
+        for p in (proc, udisks_proc):
+            if p is not None and p.poll() is None:
+                p.terminate()
+                try:
+                    p.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+
+
+# ---------------------------------------------------------------------------
+# Status & GPU Diagnostics (rootless, 100% no-wake)
+# ---------------------------------------------------------------------------
+
+def format_ms(raw: str) -> str:
+    if not raw.isdigit():
+        return "N/A"
+    sec = int(raw) // 1000
+    h, rem = divmod(sec, 3600)
+    m, s = divmod(rem, 60)
+    if h:
+        return f"{h}h {m:02d}m {s:02d}s"
+    if m:
+        return f"{m}m {s:02d}s"
+    return f"{s}s"
+
+
+def _read_ui_summary() -> str | None:
+    exe = find_hypr_power_mode()
+    if not exe or os.geteuid() == 0:
+        return None
+    res = subprocess.run([exe, "status", "--brief"], capture_output=True, text=True)
+    if res.returncode == 0 and res.stdout.strip():
+        return res.stdout.strip()
+    return None
+
+
+def cmd_status() -> None:
+    state = load_state()
+    cap = read_text(BAT_DIR / "capacity")
+    bstat = read_text(BAT_DIR / "status")
+    ctypes = read_text(BAT_DIR / "charge_types")
+    pnow_uw = read_text(BAT_DIR / "power_now", "0")
+    pnow_w = f"{int(pnow_uw) / 1_000_000:.2f} W" if pnow_uw.isdigit() else "N/A"
+
+    print("=== 1. Power & Battery ===")
+    print(f"  Source        : {format_power_source()}")
+    print(f"  Battery       : {cap}% ({bstat}, draw: {pnow_w})")
+    print(f"  Charge mode   : {ctypes}")
+
+    print("\n=== 2. Mode, TLP & Lenovo EC ===")
+    tlp_prof = read_tlp_profile() or "N/A"
+    cur_mode = TLP_TO_MODE.get(tlp_prof, state.get("mode", "N/A"))
+    pdir = find_platform_profile_dir()
+    ec_prof = read_text(pdir / "profile") if pdir else "N/A"
+    ec_choices = read_text(pdir / "choices") if pdir else "N/A"
+    ec_drv = read_text(pdir / "name") if pdir else "N/A"
+    tdp_active = state.get("tdp") if ec_prof == "custom" else None
+    tdp_label = f"{tdp_active} ({state.get('tdp_desc', 'custom WMI')})" if tdp_active else ("custom (manual)" if ec_prof == "custom" else "stock (EC default)")
+
+    print(f"  Active mode   : {cur_mode}  (TLP/Noctalia: {tlp_prof} | AC default: balanced, BAT default: low)")
+    print(f"  Custom TDP    : {tdp_label}  (Fn+Q custom -> {get_last_tdp_preset()})")
+    print(f"  Lenovo EC     : {ec_prof}  (Fn+Q synced via {ec_drv}; choices: {ec_choices})")
+    print(f"  Daemon watch  : {get_service_state('loq-power.service')}  (D-Bus + Fn+Q EC + UDisks2 S70)")
+
+    print("\n=== 3. CPU, RAPL & Intel iGPU ===")
+    epp = read_text(CPU0_FREQ / "energy_performance_preference")
+    gov = read_text(CPU0_FREQ / "scaling_governor")
+    no_turbo = read_text(INTEL_PSTATE / "no_turbo")
+    max_pct = read_text(INTEL_PSTATE / "max_perf_pct")
+    hwp_dyn = read_text(INTEL_PSTATE / "hwp_dynamic_boost")
+    p0_max = read_text(Path("/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq"))
+    p4_max = read_text(Path("/sys/devices/system/cpu/cpufreq/policy4/scaling_max_freq"))
+    e12_max = read_text(Path("/sys/devices/system/cpu/cpufreq/policy12/scaling_max_freq"))
+    print(f"  CPU governor  : {gov} | EPP: {epp} | max_perf: {max_pct}% | turbo: {'OFF' if no_turbo == '1' else 'ON'} | HWP dyn boost: {hwp_dyn}")
+    print(f"  scaling_max   : P0={p0_max} | P4={p4_max} | E12={e12_max} kHz")
+    print(f"  User CPU set  : {get_cores_status()}")
+
+    p1, p2, m1, m2 = read_rapl_watts()
+    if p1 is not None and p2 is not None:
+        mmio_str = f"  (MMIO: {m1}/{m2} W)" if (m1 is not None and m2 is not None) else ""
+        print(f"  Intel RAPL    : PL1 = {p1} W | PL2 = {p2} W{mmio_str}")
+
+    if IGPU_DRM.is_dir():
+        gmin = read_text(IGPU_DRM / "gt_min_freq_mhz")
+        gmax = read_text(IGPU_DRM / "gt_max_freq_mhz")
+        gbst = read_text(IGPU_DRM / "gt_boost_freq_mhz")
+        print(f"  Intel iGPU    : min={gmin} | max={gmax} | boost={gbst} MHz")
+
+    print("\n=== 4. Lenovo WMI TDP Limits (lenovo-wmi-other-0) ===")
+    if WMI_OTHER_DIR.is_dir():
+        for key, (attr_name, label) in ATTR_MAP.items():
+            info = get_wmi_attr_info(attr_name)
+            if info["exists"]:
+                flag = f"--{key.replace('_', '-')}"
+                print(f"  {flag:<15} {label:<28} : {str(info['cur']):>4}  (min={info['min']}, max={info['max']}, def={info['def']})")
+    else:
+        print("  Not available")
+
+    print("\n=== 5. NVIDIA RTX 5060 (no-wake) ===")
+    pstate = read_text(DGPU_PCI / "power_state")
+    rstat = read_text(DGPU_PCI / "power/runtime_status")
+    rctrl = read_text(DGPU_PCI / "power/control")
+    print(f"  PCI 01:00.0   : state={pstate} | runtime_status={rstat} | control={rctrl}")
+    powerd_st = get_service_state(NVIDIA_POWERD_SERVICE)
+    dropin_ok = "cpufreq RO drop-in OK" if NVIDIA_POWERD_DROPIN.exists() else "WARN: no cpufreq RO drop-in"
+    print(f"  nvidia-powerd : {powerd_st}  ({dropin_ok}; lifts 45 W VBIOS cap to cTGP)")
+
+    ui_summary = _read_ui_summary()
+    if ui_summary:
+        print("\n=== 6. UI (Hyprland & PipeWire) ===")
+        print(f"  Display/Audio : {ui_summary}")
+
+    print("\n=== 7. Hardware Hygiene (no-wake) ===")
+    print(f"  r8169 ASPM    : {format_r8169_status()}")
+    print(f"  S70 BLADE SSD : {format_s70_status()}")
+    _, cur_ltr, ltr_line = read_xhci_ltr_line()
+    if cur_ltr is not None:
+        print(f"  PMC0:XHCI LTR : LTR_IGNORE={cur_ltr}  ({ltr_line})")
+    else:
+        print(f"  PMC0:XHCI LTR : {ltr_line}")
+
+
+def cmd_gpu_status(all_procs: bool = False) -> None:
+    if all_procs:
+        ensure_root()
+
+    print("=== PCIe Runtime PM Chain (no-wake check) ===")
+    chain = [
+        ("0000:00:01.0", "PEG010 Root Port"),
+        ("0000:01:00.0", "RTX 5060 Mobile"),
+        ("0000:01:00.1", "NVIDIA HDMI Audio"),
+    ]
+    dgpu_active = False
+    for addr, label in chain:
+        p = Path("/sys/bus/pci/devices") / addr
+        state = read_text(p / "power_state")
+        rstat = read_text(p / "power/runtime_status")
+        ctrl = read_text(p / "power/control")
+        susp = format_ms(read_text(p / "power/runtime_suspended_time"))
+        act = format_ms(read_text(p / "power/runtime_active_time"))
+        if addr == "0000:01:00.0" and rstat == "active":
+            dgpu_active = True
+        print(f"  {addr} ({label:<17}) : {state:<6} | {rstat:<9} | ctrl={ctrl:<4} | sleep={susp} / active={act}")
+
+    psave = read_text(Path("/sys/module/snd_hda_intel/parameters/power_save"))
+    pctrl = read_text(Path("/sys/module/snd_hda_intel/parameters/power_save_controller"))
+    print(f"\n=== snd_hda_intel PM ===\n  power_save={psave} | power_save_controller={pctrl}")
+
+    print("\n=== Processes Holding NVIDIA / dGPU Devices ===")
+    dev_nodes = sorted(
+        set(glob.glob("/dev/nvidia*"))
+        | set(glob.glob("/dev/dri/by-path/pci-0000:01:00.0-*"))
+    )
+    if not dev_nodes:
+        print("  No NVIDIA device nodes found.")
+        return
+
+    if shutil.which("fuser"):
+        res = subprocess.run(["fuser", "-v", *dev_nodes], capture_output=True, text=True)
+        output = (res.stderr or "").strip()
+        if output:
+            for line in output.splitlines():
+                print(f"  {line}")
+        else:
+            print("  None (no visible processes holding dGPU).")
+            if dgpu_active and os.geteuid() != 0:
+                print("  Tip: run 'loq-power gpu status --all' to also inspect root-owned processes.")
+    else:
+        print("  'fuser' not installed; cannot list processes.")
+
+
+# ---------------------------------------------------------------------------
+# CLI Definition
+# ---------------------------------------------------------------------------
+
+def build_parser() -> argparse.ArgumentParser:
+    prog = Path(sys.argv[0]).name or "loq-power"
+    parser = argparse.ArgumentParser(
+        prog=prog,
+        description="Unified layered power manager for Lenovo LOQ 15IRX10.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Examples:\n"
+            "  loq-power status                  # Full overview (rootless, no-wake)\n"
+            "  loq-power mode low                # Switch to low (EC low-power + E-cores + RAPL 12/20W + 60Hz)\n"
+            "  loq-power mode balanced           # Switch to balanced (AC default, 4.9 GHz, powerd OFF, 144Hz)\n"
+            "  loq-power mode performance        # Switch to performance (EC performance, powerd ON on AC)\n"
+            "  loq-power mode cycle              # Cycle low -> balanced -> performance (rootless)\n"
+            "  loq-power tdp list                # List custom AC TDP/TGP presets\n"
+            "  loq-power tdp apply game-cool     # Apply custom TDP preset (EC custom + WMI limits)\n"
+            "  loq-power tdp stock               # Reset custom TDP back to stock EC profile\n"
+            "  loq-power tdp set --pl1 60 --gpu 95 --ppab 15\n"
+            "  loq-power tdp rapl 20 35          # Set Intel RAPL PL1/PL2 manually\n"
+            "  loq-power cpu cores ecores        # Pin user.slice to E-cores only (all|ecores|2p8e)\n"
+            "  loq-power gpu powerd on           # Manage nvidia-powerd manually\n"
+            "  loq-power ui low                  # Override Hyprland/PipeWire UI (auto|low|full)\n"
+            "  loq-power hw s70 status           # Inspect S70 BLADE sleep & UDisks2 state\n"
+            "  loq-power battery full            # Temporarily charge to 100% (conservation|full|fast)\n"
+        ),
+    )
+    sub = parser.add_subparsers(
+        dest="cmd",
+        metavar="{status,mode,tdp,ec,cpu,gpu,ui,hw,battery,watch}",
+    )
+
+    # 1. Status
+    sub.add_parser("status", help="Show unified status across all categories (rootless, no-wake)")
+
+    # 2. Top-level mode
+    p_mode = sub.add_parser("mode", help="Get or switch top-level mode: low | balanced | performance | cycle")
+    p_mode.add_argument(
+        "target",
+        nargs="?",
+        choices=["low", "balanced", "performance", "cycle", "power-saver", "bal", "perf"],
+        help="Target mode or 'cycle' (omit to print current mode)",
+    )
+    p_mode.add_argument("--no-notify", action="store_true", help="Do not send desktop notification")
+
+    # 3. Custom TDP / TGP / RAPL
+    p_tdp = sub.add_parser("tdp", help="Manage custom TDP/TGP WMI presets & Intel RAPL limits")
+    tdp_sub = p_tdp.add_subparsers(dest="tdp_cmd")
+    tdp_sub.add_parser("list", help="List available custom TDP presets")
+    p_tdp_apply = tdp_sub.add_parser("apply", help="Apply a custom TDP/TGP preset (switches EC -> custom)")
+    p_tdp_apply.add_argument("name", choices=list(TDP_PRESETS.keys()))
+    p_tdp_apply.add_argument("--no-notify", action="store_true")
+    p_tdp_stock = tdp_sub.add_parser("stock", help="Reset custom TDP back to stock EC profile of current mode")
+    p_tdp_stock.add_argument("--no-notify", action="store_true")
+    p_tdp_def = tdp_sub.add_parser("default", help="Get or set the preset auto-applied when Fn+Q enters custom")
+    p_tdp_def.add_argument("name", nargs="?", choices=list(TDP_PRESETS.keys()))
+    p_tdp_set = tdp_sub.add_parser("set", help="Set custom Lenovo WMI CPU/GPU TDP limits manually")
+    p_tdp_set.add_argument("--pl1", type=int, help="CPU sustained PL1 (50..85 W)")
+    p_tdp_set.add_argument("--pl2", type=int, help="CPU short-term PL2 (60..157 W)")
+    p_tdp_set.add_argument("--cl", type=int, help="CPU cross-loading limit w/ GPU (20..70 W)")
+    p_tdp_set.add_argument("--tau", type=int, help="CPU PL1 tau window (20..160 s)")
+    p_tdp_set.add_argument("--gpu", type=int, help="NVIDIA GPU cTGP base (45..100 W)")
+    p_tdp_set.add_argument("--ppab", type=int, help="NVIDIA GPU Dynamic Boost PPAB (10..15 W)")
+    p_tdp_set.add_argument("--gpu-cpu-boost", dest="gpu_cpu_boost", type=int, help="GPU->CPU boost (0..15 W)")
+    p_tdp_set.add_argument("--ac-offset", dest="ac_offset", type=int, help="GPU AC baseline offset (10..50 W)")
+    p_tdp_rapl = tdp_sub.add_parser("rapl", help="Set Intel RAPL CPU package PL1 [PL2] in Watts (MSR + MMIO)")
+    p_tdp_rapl.add_argument("pl1", type=int, help="PL1 in Watts (10..125)")
+    p_tdp_rapl.add_argument("pl2", type=int, nargs="?", help="Optional PL2 in Watts (pl1..165)")
+
+    # 4. Direct Lenovo EC platform_profile
+    p_ec = sub.add_parser("ec", help="Direct Lenovo EC platform_profile control (low-level, like Fn+Q)")
+    p_ec.add_argument("action", nargs="?", default="status", choices=["status", "low-power", "balanced", "performance", "max-power", "custom"])
+
+    # 5. CPU controls
+    p_cpu = sub.add_parser("cpu", help="CPU core pinning (user.slice) and frequency unclamp")
+    cpu_sub = p_cpu.add_subparsers(dest="cpu_cmd")
+    p_cpu_cores = cpu_sub.add_parser("cores", help="Get or set user.slice AllowedCPUs")
+    p_cpu_cores.add_argument("mode", nargs="?", choices=["all", "ecores", "2p8e"])
+    cpu_sub.add_parser("unclamp", help="Force-unclamp intel_pstate scaling_max_freq up to turbo max")
+
+    # 6. GPU controls
+    p_gpu = sub.add_parser("gpu", help="NVIDIA RTX 5060 RTD3 inspection (no-wake) & nvidia-powerd")
+    gpu_sub = p_gpu.add_subparsers(dest="gpu_cmd")
+    p_gpu_st = gpu_sub.add_parser("status", help="Inspect PCIe D3cold chain & processes holding dGPU")
+    p_gpu_st.add_argument("-a", "--all", action="store_true", help="Also inspect root-owned processes (uses sudo)")
+    p_gpu_pd = gpu_sub.add_parser("powerd", help="Manage nvidia-powerd.service (45W VBIOS cap lift)")
+    p_gpu_pd.add_argument("action", nargs="?", default="status", choices=["status", "on", "off"])
+
+    # 7. UI controls (Hyprland + PipeWire)
+    p_ui = sub.add_parser("ui", help="Hyprland refresh/visuals & PipeWire quantum (hypr-power-mode)")
+    p_ui.add_argument("action", nargs="?", default="status", choices=["status", "auto", "low", "full", "ac", "bat"])
+
+    # 8. Hardware hygiene
+    p_hw = sub.add_parser("hw", help="Hardware hygiene fixes (r8169 ASPM, XHCI LTR, S70 BLADE, sync)")
+    hw_sub = p_hw.add_subparsers(dest="hw_cmd")
+    p_hw_sync = hw_sub.add_parser("sync", help="Re-apply hardware sync for active/specified mode")
+    p_hw_sync.add_argument("target", nargs="?", default="auto", choices=["auto", "low", "balanced", "performance", "ac", "bat"])
+    p_hw_sync.add_argument("-q", "--quiet", action="store_true")
+    p_hw_r8169 = hw_sub.add_parser("r8169", help="Enforce PCIe ASPM L1/L1.1/L1.2 on Realtek r8169")
+    p_hw_r8169.add_argument("-q", "--quiet", action="store_true")
+    p_hw_ltr = hw_sub.add_parser("xhci-ltr", help="Control Intel PMC PMC0:XHCI LTR_IGNORE")
+    p_hw_ltr.add_argument("action", nargs="?", default="status", choices=["status", "auto", "ignore", "restore"])
+    p_hw_s70 = hw_sub.add_parser("s70", help="Manage S70 BLADE SSD PS4 sleep & UDisks2 auto-stop")
+    p_hw_s70.add_argument("action", nargs="?", default="status", choices=["status", "sleep", "wake"])
+    p_hw_s70.add_argument("-f", "--force", action="store_true", help="Stop udisks2 even if a GUI file manager is open")
+    hw_sub.add_parser("on-ac", help="Exit 0 if on AC/USB-C PD power, 1 if on battery (useful in scripts)")
+
+    # 9. Battery charge mode
+    p_bat = sub.add_parser("battery", help="Get or set Lenovo battery charge mode (charge_types)")
+    p_bat.add_argument("mode", nargs="?", default="status", choices=["status", "conservation", "full", "fast"])
+
+    # 10. System daemon
+    sub.add_parser("watch", help="Run zero-polling D-Bus + Fn+Q EC + UDisks2 daemon (loq-power.service)")
+
+    # Backwards-compatible shortcuts (omitting `help=` hides them cleanly from --help)
+    p_cyc = sub.add_parser("cycle")
+    p_cyc.add_argument("target", nargs="?", default="cycle")
+    p_cyc.add_argument("--no-notify", action="store_true")
+    p_sync = sub.add_parser("sync")
+    p_sync.add_argument("target", nargs="?", default="auto")
+    p_sync.add_argument("-q", "--quiet", action="store_true")
+    p_r8169 = sub.add_parser("r8169")
+    p_r8169.add_argument("-q", "--quiet", action="store_true")
+
+    return parser
+
+
+def main() -> None:
+    parser = build_parser()
+    args = parser.parse_args()
+
+    if not args.cmd or args.cmd == "status":
+        cmd_status()
+        return
+
+    if args.cmd == "mode":
+        cmd_mode(target=args.target, notify=not args.no_notify)
+        return
+
+    if args.cmd == "cycle":
+        cmd_mode(target=args.target, notify=not args.no_notify)
+        return
+
+    if args.cmd == "ui":
+        cmd_ui(args.action)
+        return
+
+    if args.cmd == "tdp":
+        if not args.tdp_cmd or args.tdp_cmd == "list":
+            fnq_def = get_last_tdp_preset()
+            print("Custom TDP/TGP presets (`loq-power tdp apply <name>`):")
+            for name, cfg in TDP_PRESETS.items():
+                tag = "  [Fn+Q custom]" if name == fnq_def else ""
+                print(f"  {name:<12} : {cfg['desc']}{tag}")
+            print("\nOther commands:")
+            print("  stock          : Reset custom TDP back to stock EC profile of current mode")
+            print("  default [name] : Show/set preset auto-applied on Fn+Q -> custom")
+            print("  set ...        : Set custom WMI limits manually (e.g. --pl1 60 --gpu 95 --ppab 15)")
+            print("  rapl PL1 [PL2] : Set Intel RAPL package limits in Watts")
+            return
+        if args.tdp_cmd == "default" and not args.name:
+            print(f"Fn+Q custom preset : {get_last_tdp_preset()} ({TDP_PRESETS[get_last_tdp_preset()]['desc']})")
+            return
+        ensure_root()
+        if args.tdp_cmd == "apply":
+            cmd_tdp_apply(args.name, notify=not args.no_notify)
+        elif args.tdp_cmd == "stock":
+            cmd_tdp_stock(notify=not args.no_notify)
+        elif args.tdp_cmd == "default":
+            set_last_tdp_preset(args.name)
+            print(f"[OK] Fn+Q custom preset -> {args.name} ({TDP_PRESETS[args.name]['desc']})")
+            push_noctalia_refresh()
+        elif args.tdp_cmd == "set":
+            vals = {k: getattr(args, k) for k in ATTR_MAP if getattr(args, k) is not None}
+            if not vals:
+                sys.exit("Specify at least one limit, e.g.: loq-power tdp set --pl1 65 --pl2 110 --gpu 95 --ppab 15")
+            mark_watch_suppress(3.0, expected_ec="custom")
+            set_wmi_values(vals)
+            if vals.get("gpu", 0) > 45 or "ppab" in vals:
+                set_nvidia_powerd(True)
+            update_state(tdp="custom", tdp_desc="manual WMI limits")
+            show_power_osd("custom", "Custom TDP", "Manual WMI limits")
+            push_noctalia_refresh()
+        elif args.tdp_cmd == "rapl":
+            set_rapl(args.pl1, args.pl2)
+            update_state(rapl_override=[args.pl1, args.pl2])
+            push_noctalia_refresh()
+        return
+
+    if args.cmd == "ec":
+        pdir = find_platform_profile_dir()
+        if args.action == "status":
+            if not pdir:
+                print("Lenovo EC platform_profile: not found")
+            else:
+                print(f"Driver  : {read_text(pdir / 'name')}")
+                print(f"Profile : {read_text(pdir / 'profile')}")
+                print(f"Choices : {read_text(pdir / 'choices')}")
+            return
+        ensure_root()
+        set_ec_profile(args.action)
+        return
+
+    if args.cmd == "cpu":
+        if not args.cpu_cmd:
+            print(f"User CPU set : {get_cores_status()}")
+            p0 = read_text(Path("/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq"))
+            p4 = read_text(Path("/sys/devices/system/cpu/cpufreq/policy4/scaling_max_freq"))
+            e12 = read_text(Path("/sys/devices/system/cpu/cpufreq/policy12/scaling_max_freq"))
+            print(f"scaling_max  : P0={p0} | P4={p4} | E12={e12} kHz")
+            return
+        if args.cpu_cmd == "cores":
+            if not args.mode:
+                print(f"User CPU set : {get_cores_status()}")
+                return
+            ensure_root()
+            set_cores_mode(args.mode)
+        elif args.cpu_cmd == "unclamp":
+            ensure_root()
+            if not unclamp_freqs_if_turbo_on(quiet=False, wait_for_turbo=False):
+                print("[OK] scaling_max_freq already unclamped (or Turbo is OFF).")
+        return
+
+    if args.cmd == "gpu":
+        if not args.gpu_cmd or args.gpu_cmd == "status":
+            cmd_gpu_status(all_procs=bool(getattr(args, "all", False)))
+            return
+        if args.gpu_cmd == "powerd":
+            if args.action == "status":
+                st = get_service_state(NVIDIA_POWERD_SERVICE)
+                dropin = "installed" if NVIDIA_POWERD_DROPIN.exists() else "MISSING"
+                print(f"nvidia-powerd : {st}")
+                print(f"cpufreq dropin: {dropin} ({NVIDIA_POWERD_DROPIN})")
+                print(f"Power source  : {format_power_source()}")
+                return
+            ensure_root()
+            set_nvidia_powerd(args.action == "on", allow_on_battery=True)
+        return
+
+    if args.cmd == "hw":
+        if not args.hw_cmd:
+            print(f"Power source  : {format_power_source()}")
+            print(f"r8169 ASPM    : {format_r8169_status()}")
+            print(f"S70 BLADE SSD : {format_s70_status()}")
+            _, _, line = read_xhci_ltr_line()
+            print(f"PMC0:XHCI LTR : {line}")
+            return
+        if args.hw_cmd == "on-ac":
+            sys.exit(0 if is_on_ac() else 1)
+        if args.hw_cmd == "s70":
+            cmd_s70(args.action, force=args.force)
+            return
+        if args.hw_cmd == "xhci-ltr" and args.action == "status":
+            _, _, line = read_xhci_ltr_line()
+            print(f"Power source : {format_power_source()}")
+            print(f"XHCI LTR     : {line}")
+            return
+        ensure_root()
+        if args.hw_cmd == "sync":
+            cmd_sync(args.target, quiet=args.quiet)
+        elif args.hw_cmd == "r8169":
+            apply_r8169_aspm(quiet=args.quiet)
+        elif args.hw_cmd == "xhci-ltr":
+            apply_xhci_ltr(args.action)
+        return
+
+    if args.cmd == "battery":
+        if args.mode == "status":
+            cap = read_text(BAT_DIR / "capacity")
+            bstat = read_text(BAT_DIR / "status")
+            ctypes = read_text(BAT_DIR / "charge_types")
+            print(f"Battery     : {cap}% ({bstat})")
+            print(f"Charge mode : {ctypes}")
+            return
+        ensure_root()
+        set_battery_mode(args.mode)
+        push_noctalia_refresh()
+        return
+
+    ensure_root()
+    if args.cmd == "watch":
+        cmd_watch()
+    elif args.cmd == "sync":
+        cmd_sync(args.target, quiet=args.quiet)
+    elif args.cmd == "r8169":
+        apply_r8169_aspm(quiet=args.quiet)
+
+
+if __name__ == "__main__":
+    main()

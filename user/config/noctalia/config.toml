@@ -1,0 +1,179 @@
+# Variant 1: Two capsules in bar (Hardware left + Power/Battery right) + popup dashboard on click
+[accessibility]
+ui_scale = 1.20
+
+[bar.default]
+center = [ "workspaces" ]
+concave_edge_corners = true
+end = [ "media", "spacer_1", "tray", "group:g2", "group:g3", "session" ]
+margin_edge = 0
+margin_ends = 0
+radius_bottom_left = 12
+radius_bottom_right = 12
+radius_top_left = 0
+radius_top_right = 0
+scale = 1.10
+start = [ "clock", "spacer_1", "group:g1" ]
+thickness = 35
+
+    [[bar.default.capsule_group]]
+    border = ""
+    fill = "on_secondary"
+    id = "g1"
+    members = [ "loq_cpu", "smart_gpu" ]
+    opacity = 1.0
+    padding = 6.0
+
+    [[bar.default.capsule_group]]
+    border = ""
+    fill = "on_secondary"
+    id = "g2"
+    members = [ "loq_power", "battery_power" ]
+    opacity = 1.0
+    padding = 6.0
+
+    [[bar.default.capsule_group]]
+    border = ""
+    fill = "on_secondary"
+    id = "g3"
+    members = [ "notifications", "network", "input_volume", "volume" ]
+    opacity = 1.0
+    padding = 6.0
+
+[calendar]
+event_date_format = "%a %e %B"
+
+[osd]
+
+    [osd.kinds]
+    power_profile = false
+
+[shell]
+clipboard_image_action_command = "swash --stdin --name \"swash-$(date +'%Y-%m-%d_%H:%M:%S').png\""
+date_format = "%a, %x"
+launch_apps_as_systemd_services = true
+polkit_agent = true
+settings_show_advanced = true
+
+    [shell.greeter_sync]
+    auto_sync = false
+
+    [shell.panel]
+    open_near_click_control_center = true
+    session_placement = "floating"
+    session_position = "center"
+
+    [shell.screenshot]
+    copy_to_clipboard = false
+    pipe_command = "swash --stdin --name \"swash-$(date +'%Y-%m-%d_%H:%M:%S').png\""
+    pipe_to_command = true
+    save_to_file = false
+
+    [[shell.session.actions]]
+    action = "lock"
+    countdown_seconds = 0.0
+    enabled = true
+    shortcut = "1"
+    variant = "default"
+
+    [[shell.session.actions]]
+    action = "logout"
+    countdown_seconds = 0.0
+    enabled = true
+    shortcut = "2"
+    variant = "default"
+
+    [[shell.session.actions]]
+    action = "lock_and_suspend"
+    countdown_seconds = 1.0
+    enabled = true
+    shortcut = "3"
+    variant = "default"
+
+    [[shell.session.actions]]
+    action = "reboot"
+    countdown_seconds = 1.0
+    enabled = true
+    shortcut = "4"
+    variant = "default"
+
+    [[shell.session.actions]]
+    action = "shutdown"
+    countdown_seconds = 1.0
+    enabled = true
+    shortcut = "5"
+    variant = "destructive"
+
+[theme]
+mode = "dark"
+pure_black_dark = true
+source = "wallpaper"
+wallpaper_scheme = "m3-tonal-spot"
+
+    [theme.templates]
+    builtin_ids = [ "btop", "gtk3", "gtk4", "kcolorscheme", "kitty", "qt", "alacritty" ]
+
+    [theme.templates.user.omp_m3]
+    input_path = "/home/ilay034/.local/share/noctalia-prompt-templates/omp-palette.json"
+    output_path = "$XDG_CONFIG_HOME/oh-my-posh/noctalia-m3.omp.json"
+
+    [theme.templates.user.sshp_m3]
+    input_path = "/home/ilay034/.local/share/noctalia-prompt-templates/sshp-colors.sh"
+    output_path = "$XDG_DATA_HOME/sshp-colors.sh"
+
+[widget.clock]
+capsule = true
+capsule_fill = "on_secondary"
+color = "secondary"
+format = "{:%H:%M %a %m/%d/%y}"
+
+[widget.media]
+hide_when_no_media = true
+title_scroll = "on_hover"
+
+[widget.network]
+color = "secondary"
+
+[widget.notifications]
+color = "secondary"
+
+[widget.session]
+color = "error"
+
+[widget.spacer_1]
+type = "spacer"
+
+[widget.loq_cpu]
+type = "local/loq-power:cpu"
+
+[widget.smart_gpu]
+type = "local/smart-gpu:gpu"
+
+[widget.loq_power]
+type = "local/loq-power:status"
+
+[widget.battery_power]
+type = "local/battery-power:power"
+
+[widget.tray]
+capsule = true
+capsule_fill = "on_secondary"
+
+[widget.input_volume]
+color = "secondary"
+device = "input"
+hide_when_inactive = true
+show_label = false
+type = "volume"
+
+[widget.volume]
+color = "secondary"
+show_label = false
+
+[widget.workspaces]
+active_pill_size = 2.5
+capsule = true
+capsule_fill = "on_primary"
+inactive_pill_size = 1.0
+pill_scale = 0.80
+show_labels = false

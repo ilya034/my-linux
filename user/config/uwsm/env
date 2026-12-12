@@ -1,0 +1,22 @@
+export BROWSER=firefox
+export TERM=foot
+export QT_QPA_PLATFORM="wayland;xcb"
+export QT_QPA_PLATFORMTHEME="qt6ct"
+export ELECTRON_OZONE_PLATFORM_HINT=auto
+export HYPRCURSOR_THEME="Bibata-Modern-Ice"
+export HYPRCURSOR_SIZE=24
+export XCURSOR_THEME="Bibata-Modern-Ice"
+export XCURSOR_SIZE=24
+
+export PATH="$HOME/.local/bin:$PATH"
+export DOTNET_ROOT="$HOME/.dotnet"
+export PATH="$DOTNET_ROOT:$DOTNET_ROOT/tools:$PATH"
+
+# Force all regular apps onto Intel iGPU (lets NVIDIA RTX 5060 sleep in RTD3)
+# Use `prime-run <app>` or `dgpu-run <app>` for games / heavy graphics.
+# Note: AQ_DRM_DEVICES is set in ~/.config/uwsm/env-hyprland
+export DRI_PRIME="pci-0000_00_02_0"
+export __GLX_VENDOR_LIBRARY_NAME="mesa"
+export __EGL_VENDOR_LIBRARY_FILENAMES="/usr/share/glvnd/egl_vendor.d/50_mesa.json"
+export VK_LOADER_DRIVERS_SELECT="*intel*"
+export LIBVA_DRIVER_NAME="iHD"

@@ -1,0 +1,10 @@
+id = "local/battery-power"
+name = "Battery Power Draw"
+description = "Shows live laptop power consumption (W) from sysfs while running on battery"
+version = "1.0.0"
+plugin_api = 3
+author = "ilay034"
+
+[[widget]]
+id = "power"
+entry = "widget.luau"

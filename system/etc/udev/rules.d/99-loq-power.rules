@@ -1,0 +1,5 @@
+# Unified Lenovo LOQ 15IRX10 power rules:
+# 1. On AC / USB-C PD <-> Battery switch, run loq-power hw sync 1s after TLP finishes
+ACTION=="change", SUBSYSTEM=="power_supply", ATTR{type}!="Battery", RUN+="/usr/bin/systemd-run --no-block --quiet --timer-property=AccuracySec=100ms --on-active=1s /usr/local/bin/loq-power hw sync auto -q"
+# 2. Enforce ASPM L1/L1.2 when Realtek RTL8168H (r8169) appears
+ACTION=="add|change", SUBSYSTEM=="pci", ATTR{vendor}=="0x10ec", ATTR{device}=="0x8168", TEST=="link/l1_aspm", RUN+="/usr/local/bin/loq-power hw r8169 -q"

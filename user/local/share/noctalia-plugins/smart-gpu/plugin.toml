@@ -1,0 +1,10 @@
+id = "local/smart-gpu"
+name = "Smart Hybrid GPU Monitor"
+description = "RTD3-aware NVIDIA RTX 5060 + Intel iGPU monitor that never wakes a sleeping dGPU"
+version = "1.0.0"
+plugin_api = 3
+author = "ilay034"
+
+[[widget]]
+id = "gpu"
+entry = "widget.luau"

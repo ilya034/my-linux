@@ -1,0 +1,14 @@
+[Unit]
+Description=Hyprland automatic power-mode UI switcher (low 60Hz <-> full 144Hz, VRR, visuals, PipeWire quantum)
+PartOf=graphical-session.target
+After=graphical-session.target pipewire.service
+ConditionEnvironment=HYPRLAND_INSTANCE_SIGNATURE
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/hypr-power-mode watch
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target
