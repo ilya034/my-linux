@@ -3,6 +3,7 @@
 case "$1" in
     post)
         systemd-run --no-block --quiet \
+            --unit=loq-power-resume-sync \
             --timer-property=AccuracySec=100ms \
             --on-active=2s \
             /usr/local/bin/loq-power hw sync auto -q

@@ -4,7 +4,10 @@
 
 local BAT_DIR = "/sys/class/power_supply/BAT1"
 local ACAD_PATH = "/sys/class/power_supply/ACAD/online"
-local USBC_PATH = "/sys/class/power_supply/ucsi-source-psy-USBC000:001/online"
+local USBC_PATHS = {
+    "/sys/class/power_supply/ucsi-source-psy-USBC000:001/online",
+    "/sys/class/power_supply/ucsi-source-psy-USBC000:002/online",
+}
 local TICK_ACTIVE_MS = 10000
 local TICK_IDLE_AC_MS = 20000
 
@@ -126,9 +129,18 @@ local function pickChargeModeLabel(raw)
     return raw ~= "" and raw or "N/A"
 end
 
+local function isUsbcOnline()
+    for _, p in ipairs(USBC_PATHS) do
+        if readSys(p) == "1" then
+            return true
+        end
+    end
+    return false
+end
+
 function update()
     local acMains = (readSys(ACAD_PATH) == "1")
-    local acUsbc = (readSys(USBC_PATH) == "1")
+    local acUsbc = isUsbcOnline()
     local onAc = acMains or acUsbc
 
     local status = readSys(BAT_DIR .. "/status")

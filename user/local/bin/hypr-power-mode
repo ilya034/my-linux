@@ -36,11 +36,14 @@ POWER_SUPPLY_DIR = Path("/sys/class/power_supply")
 DBUS_DEST = "org.freedesktop.UPower.PowerProfiles"
 DBUS_PATH = "/org/freedesktop/UPower/PowerProfiles"
 MONITOR = "eDP-1"
-SCALE = "1.25"
+DEFAULT_SCALE = "1.25"
 
 PROFILES = {
     "low": {
         "mode": "1920x1080@60",
+        "width": 1920,
+        "height": 1080,
+        "refresh": 60.0,
         "blur": "false",
         "shadow": "false",
         "animations": "false",
@@ -51,6 +54,9 @@ PROFILES = {
     },
     "full": {
         "mode": "1920x1080@144",
+        "width": 1920,
+        "height": 1080,
+        "refresh": 144.0,
         "blur": "true",
         "shadow": "true",
         "animations": "true",
@@ -99,7 +105,10 @@ def read_ac_online() -> bool:
 def read_tlp_profile() -> str | None:
     if not shutil.which("tlpctl"):
         return None
-    res = subprocess.run(["tlpctl", "get"], capture_output=True, text=True, check=False)
+    try:
+        res = subprocess.run(["tlpctl", "get"], capture_output=True, text=True, timeout=5.0, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
     if res.returncode == 0:
         val = res.stdout.strip()
         if val:
@@ -165,26 +174,51 @@ def resolve_target_mode(env: dict[str, str], ignore_override: bool = False) -> t
     return ("full" if ac else "low"), ("AC" if ac else "Battery")
 
 
-def run_hyprctl(args: list[str], env: dict[str, str]) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["hyprctl", *args],
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+def run_hyprctl(args: list[str], env: dict[str, str], timeout: float = 5.0) -> subprocess.CompletedProcess[str]:
+    try:
+        return subprocess.run(
+            ["hyprctl", *args],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(["hyprctl", *args], 124, "", f"timeout after {timeout:.1f}s")
+    except OSError as exc:
+        return subprocess.CompletedProcess(["hyprctl", *args], 127, "", str(exc))
+
+
+def read_monitor_state(env: dict[str, str]) -> dict[str, object] | None:
+    res = run_hyprctl(["-j", "monitors"], env)
+    if res.returncode != 0:
+        return None
+    try:
+        monitors = json.loads(res.stdout)
+        for m in monitors:
+            if m.get("name") == MONITOR:
+                return m
+    except (json.JSONDecodeError, TypeError):
+        pass
+    return None
 
 
 def apply_pipewire_quantum(quantum: str, env: dict[str, str]) -> bool:
     if not shutil.which("pw-metadata"):
         return False
-    res = subprocess.run(
-        ["pw-metadata", "-n", "settings", "0", "clock.force-quantum", quantum],
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    try:
+        res = subprocess.run(
+            ["pw-metadata", "-n", "settings", "0", "clock.force-quantum", quantum],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print(f"[hypr-power-mode] warning: pw-metadata error: {exc}", file=sys.stderr, flush=True)
+        return False
     if res.returncode != 0:
         print(
             f"[hypr-power-mode] warning: pw-metadata failed (rc={res.returncode}): "
@@ -199,13 +233,17 @@ def apply_pipewire_quantum(quantum: str, env: dict[str, str]) -> bool:
 def read_pipewire_quantum(env: dict[str, str]) -> str:
     if not shutil.which("pw-metadata"):
         return "N/A"
-    res = subprocess.run(
-        ["pw-metadata", "-n", "settings", "0", "clock.force-quantum"],
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    try:
+        res = subprocess.run(
+            ["pw-metadata", "-n", "settings", "0", "clock.force-quantum"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return "N/A"
     if res.returncode != 0:
         return "N/A"
     m = re.search(r"value:'([^']*)'", res.stdout)
@@ -214,9 +252,31 @@ def read_pipewire_quantum(env: dict[str, str]) -> str:
 
 def apply_mode(mode: str, env: dict[str, str], reason: str = "") -> bool:
     cfg = PROFILES[mode]
-    lua_code = (
-        f'hl.monitor({{ output = "{MONITOR}", mode = "{cfg["mode"]}", '
-        f'position = "auto", scale = "{SCALE}" }}); '
+    mon = read_monitor_state(env)
+    scale_str = DEFAULT_SCALE
+    need_modeset = True
+    if mon is not None:
+        raw_scale = mon.get("scale")
+        if isinstance(raw_scale, (int, float)) and raw_scale > 0:
+            scale_str = f"{raw_scale:g}"
+        cur_w = mon.get("width")
+        cur_h = mon.get("height")
+        cur_hz = mon.get("refreshRate")
+        if (
+            cur_w == cfg["width"]
+            and cur_h == cfg["height"]
+            and isinstance(cur_hz, (int, float))
+            and abs(float(cur_hz) - float(cfg["refresh"])) < 1.5
+        ):
+            need_modeset = False
+
+    parts: list[str] = []
+    if need_modeset:
+        parts.append(
+            f'hl.monitor({{ output = "{MONITOR}", mode = "{cfg["mode"]}", '
+            f'position = "auto", scale = "{scale_str}" }})'
+        )
+    parts.append(
         f'hl.config({{ decoration = {{ '
         f'active_opacity = {cfg["active_opacity"]}, '
         f'inactive_opacity = {cfg["inactive_opacity"]}, '
@@ -225,6 +285,7 @@ def apply_mode(mode: str, env: dict[str, str], reason: str = "") -> bool:
         f'}}, animations = {{ enabled = {cfg["animations"]} }}, '
         f'misc = {{ vrr = {cfg["vrr"]} }} }})'
     )
+    lua_code = "; ".join(parts)
     res = run_hyprctl(["eval", lua_code], env)
     out = res.stdout.strip()
     if res.returncode != 0 or out != "ok":
@@ -238,9 +299,10 @@ def apply_mode(mode: str, env: dict[str, str], reason: str = "") -> bool:
     pw_ok = apply_pipewire_quantum(cfg["pw_force_quantum"], env)
     pw_str = cfg["pw_force_quantum"] if pw_ok else "skipped"
     why = f" [{reason}]" if reason else ""
+    mon_tag = cfg["mode"] if need_modeset else f"{cfg['mode']} (kept)"
     print(
         f"[hypr-power-mode] applied '{mode}'{why} "
-        f"({MONITOR} {cfg['mode']}, vrr={cfg['vrr']}, blur={cfg['blur']}, "
+        f"({MONITOR} {mon_tag}, vrr={cfg['vrr']}, blur={cfg['blur']}, "
         f"opacity={cfg['active_opacity']}/{cfg['inactive_opacity']}, "
         f"anim={cfg['animations']}, pw_quantum={pw_str})",
         flush=True,
@@ -425,16 +487,24 @@ def cmd_watch(env: dict[str, str]) -> int:
                             tlp_prof = m.group(1)
                             new_ui = ui_mode_from_tlp(tlp_prof)
                             # Mode change resets manual UI override so UI stays synced with mode
-                            had_override = read_override(env) is not None
+                            prev_override = read_override(env)
                             write_override(None, env)
-                            if new_ui != current_ui or had_override:
+                            effective_prev = prev_override or current_ui
+                            if new_ui != effective_prev:
                                 current_ui = new_ui
                                 apply_mode(current_ui, env, reason=f"mode {tlp_prof}")
+                            else:
+                                current_ui = new_ui
                     if eof:
                         try:
                             sel.unregister(dbus_proc.stdout.fileno())
                         except KeyError:
                             pass
+                        try:
+                            dbus_proc.wait(timeout=1)
+                        except subprocess.TimeoutExpired:
+                            dbus_proc.kill()
+                        dbus_proc = None
 
                 elif key.data == "udev" and udev_proc.stdout is not None:
                     lines, udev_buf, eof = drain_lines(udev_proc.stdout.fileno(), udev_buf)

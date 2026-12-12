@@ -1,5 +1,10 @@
 #!/bin/bash
 # Run an application on the discrete NVIDIA GPU (overrides iGPU-only session defaults)
+if [ "$#" -eq 0 ]; then
+    echo "Usage: prime-run <command> [args...]" >&2
+    exit 2
+fi
+
 unset __EGL_VENDOR_LIBRARY_FILENAMES
 unset DRI_PRIME
 unset LIBVA_DRIVER_NAME

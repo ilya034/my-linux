@@ -5,16 +5,20 @@
 
 local STATE_FILE = "/run/loq-power/state.json"
 local CONFIG_FILE = "/var/lib/loq-power/config.json"
-local EC_PROFILE = "/sys/class/platform-profile/platform-profile-0/profile"
 local RAPL_PL1 = "/sys/class/powercap/intel-rapl:0/constraint_0_power_limit_uw"
 local RAPL_PL2 = "/sys/class/powercap/intel-rapl:0/constraint_1_power_limit_uw"
 local WMI_DIR = "/sys/class/firmware-attributes/lenovo-wmi-other-0/attributes"
 local ACAD_PATH = "/sys/class/power_supply/ACAD/online"
-local USBC_PATH = "/sys/class/power_supply/ucsi-source-psy-USBC000:001/online"
+local USBC_PATHS = {
+    "/sys/class/power_supply/ucsi-source-psy-USBC000:001/online",
+    "/sys/class/power_supply/ucsi-source-psy-USBC000:002/online",
+}
 
 local TICK_AC_MS = 15000
 local TICK_BAT_MS = 25000
 
+local ecProfilePath = nil
+local switchInFlight = false
 local lastInterval = nil
 local lastGlyph = nil
 local lastText = nil
@@ -68,7 +72,30 @@ local function jsonString(raw, key)
 end
 
 local function isOnAc()
-    return readSys(ACAD_PATH) == "1" or readSys(USBC_PATH) == "1"
+    if readSys(ACAD_PATH) == "1" then
+        return true
+    end
+    for _, p in ipairs(USBC_PATHS) do
+        if readSys(p) == "1" then
+            return true
+        end
+    end
+    return false
+end
+
+local function findEcProfilePath()
+    if ecProfilePath ~= nil then
+        return ecProfilePath
+    end
+    for i = 0, 3 do
+        local base = "/sys/class/platform-profile/platform-profile-" .. tostring(i)
+        if readSys(base .. "/name") == "lenovo-wmi-gamezone" then
+            ecProfilePath = base .. "/profile"
+            return ecProfilePath
+        end
+    end
+    ecProfilePath = "/sys/class/platform-profile/platform-profile-0/profile"
+    return ecProfilePath
 end
 
 local TDP_UI = {
@@ -97,7 +124,7 @@ function update()
 
     local stateRaw = noctalia.readFile(STATE_FILE) or ""
     local cfgRaw = noctalia.readFile(CONFIG_FILE) or ""
-    local ec = readSys(EC_PROFILE)
+    local ec = readSys(findEcProfilePath())
 
     local mode = jsonString(stateRaw, "mode") or EC_TO_MODE[ec] or (onAc and "balanced" or "low")
     local tdp = (ec == "custom") and (jsonString(stateRaw, "tdp") or "custom") or nil
@@ -112,18 +139,19 @@ function update()
             and string.format("%d / %d W", math.floor(pl1Uw / 1000000 + 0.5), math.floor(pl2Uw / 1000000 + 0.5))
         or "N/A"
 
-    local wmiPl1 = readSys(WMI_DIR .. "/ppt_pl1_spl/current_value")
-    local wmiPl2 = readSys(WMI_DIR .. "/ppt_pl2_sppt/current_value")
-    local wmiGpu = readSys(WMI_DIR .. "/gpu_nv_ctgp/current_value")
-    local wmiPpab = readSys(WMI_DIR .. "/gpu_nv_ppab/current_value")
-
     local lines = {
         "Режим: " .. style.label,
         string.format("EC Lenovo: %s  (Fn+Q custom → %s)", ec ~= "" and ec or "N/A", fnqTdp),
         "Intel RAPL: " .. raplStr,
     }
-    if ec == "custom" and wmiPl1 ~= "" and wmiGpu ~= "" then
-        table.insert(lines, string.format("WMI: CPU %s/%sW | GPU %s+%sW", wmiPl1, wmiPl2, wmiGpu, wmiPpab))
+    if ec == "custom" then
+        local wmiPl1 = readSys(WMI_DIR .. "/ppt_pl1_spl/current_value")
+        local wmiPl2 = readSys(WMI_DIR .. "/ppt_pl2_sppt/current_value")
+        local wmiGpu = readSys(WMI_DIR .. "/gpu_nv_ctgp/current_value")
+        local wmiPpab = readSys(WMI_DIR .. "/gpu_nv_ppab/current_value")
+        if wmiPl1 ~= "" and wmiGpu ~= "" then
+            table.insert(lines, string.format("WMI: CPU %s/%sW | GPU %s+%sW", wmiPl1, wmiPl2, wmiGpu, wmiPpab))
+        end
     end
     table.insert(lines, "ЛКМ — панель управления | ПКМ — следующий режим")
 
@@ -162,10 +190,15 @@ function onClick()
 end
 
 function onRightClick()
+    if switchInFlight then
+        return
+    end
+    switchInFlight = true
     -- Update bar badge immediately (0ms perceived lag), then run mode switch async
     local nxt = NEXT_MODE[currentDisplayedMode] or "balanced"
     applyOptimisticStyle(nxt)
     noctalia.runAsync("loq-power mode " .. nxt, function()
+        switchInFlight = false
         update()
     end)
 end

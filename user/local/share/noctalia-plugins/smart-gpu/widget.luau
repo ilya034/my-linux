@@ -10,6 +10,7 @@ local PCI_DEV = "/sys/bus/pci/devices/0000:01:00.0"
 local AC_PATHS = {
     "/sys/class/power_supply/ACAD/online",
     "/sys/class/power_supply/ucsi-source-psy-USBC000:001/online",
+    "/sys/class/power_supply/ucsi-source-psy-USBC000:002/online",
 }
 local TICK_AC_ACTIVE_MS = 3000
 local TICK_AC_SLEEP_MS = 8000

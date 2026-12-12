@@ -3,7 +3,10 @@
 -- Displays: <cpu_temp>° · <ram_used>G  |  LMB: open LOQ Power & Telemetry panel.
 
 local ACAD_PATH = "/sys/class/power_supply/ACAD/online"
-local USBC_PATH = "/sys/class/power_supply/ucsi-source-psy-USBC000:001/online"
+local USBC_PATHS = {
+    "/sys/class/power_supply/ucsi-source-psy-USBC000:001/online",
+    "/sys/class/power_supply/ucsi-source-psy-USBC000:002/online",
+}
 local RAPL_PL1 = "/sys/class/powercap/intel-rapl:0/constraint_0_power_limit_uw"
 local RAPL_PL2 = "/sys/class/powercap/intel-rapl:0/constraint_1_power_limit_uw"
 local CPU_EPP = "/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference"
@@ -69,7 +72,15 @@ local function readNum(path)
 end
 
 local function isOnAc()
-    return readSys(ACAD_PATH) == "1" or readSys(USBC_PATH) == "1"
+    if readSys(ACAD_PATH) == "1" then
+        return true
+    end
+    for _, p in ipairs(USBC_PATHS) do
+        if readSys(p) == "1" then
+            return true
+        end
+    end
+    return false
 end
 
 local function findCoretempPath()

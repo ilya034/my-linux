@@ -3,7 +3,7 @@
 **Железо:** Intel Core i7-13650HX (6P/12T + 8E, Raptor Lake-S/HX, HM770) + NVIDIA RTX 5060 Mobile (Blackwell) + 32 ГБ DDR5 (2×16) + `nvme0` Micron 2500 (Linux) + `nvme1` XPG GAMMIX S70 BLADE (Windows, не смонтирован) + CSOT T3 `MNF601BA1-4` (1080p 144 Гц, VRR 48–144 Гц, без PSR) + Realtek RTL8168H (`r8169`) + Realtek RTL8852BE (`rtw89_8852be`).
 **ОС:** CachyOS (`7.3.8-1-cachyos`), Limine, Hyprland 0.57 (Lua) + Noctalia v5.7 + UWSM, TLP 1.11 + `tlp-pd` + `scx_lavd`.
 
-> Подробное описание архитектуры скриптов (`loq-power`, `hypr-power-mode`), CLI-команд, `Fn+Q` и виджетов/панели Noctalia вынесено в отдельный файл: [loq-power-architecture.md](file:///home/ilay034/loq-power-architecture.md).
+> Подробное описание архитектуры скриптов (`loq-power`, `hypr-power-mode`), CLI-команд, `Fn+Q` и виджетов/панели Noctalia вынесено в отдельный файл: [`loq-power-architecture.md`](loq-power-architecture.md).
 
 **Замеренный результат (на батарее, 30–40% яркости, Wi-Fi, открыты LibreWolf + AyuGram + clash-verge + agy):**
 * **Итого от батареи (`BAT1`):** ~**7.0–9.1 Вт** (в спокойном простое ~`7.0–7.8 Вт`, под активным выводом в терминале ~`9.1 Вт`; до оптимизаций 11–12+ Вт; с 60 Вт·ч ≈ **6.5–8.5 ч**).
@@ -16,7 +16,7 @@
 ## 1. BIOS и прошивка
 
 * **Conservation mode (TLP → `ideapad_acpi` `charge_types = Long_Life`):** ограничение заряда ~75–80% для продления ресурса АКБ (временно до 100%: `loq-power battery full` или кнопка в панели Noctalia).
-* **Legion Optimization = Enabled, Undervolt Protection = Disabled:** аппаратная возможность андервольта разблокирована в BIOS (сам андервольт пока **отложен**, `intel-undervolt.service` выключен; готовый конфиг лежит в `/etc/intel-undervolt.conf` и `~/.local/share/loq-power-setup/intel-undervolt.conf`).
+* **Legion Optimization = Enabled, Undervolt Protection = Disabled:** аппаратная возможность андервольта разблокирована в BIOS (сам андервольт пока **отложен**, `intel-undervolt.service` выключен; шаблон с безопасным стартом `enable no` лежит в [`system/etc/intel-undervolt.conf`](../system/etc/intel-undervolt.conf)).
 
 ---
 
@@ -26,7 +26,7 @@
 * `nowatchdog` — отключён программный/NMI watchdog (`kernel.nmi_watchdog = 0`).
 * `zswap.enabled=1 zswap.compressor=zstd zswap.max_pool_percent=20 zswap.shrinker_enabled=0` — сжатый swap в RAM без принудительного вытеснения холодных страниц на SSD (`zram` отключён пустым `/etc/systemd/zram-generator.conf`).
 * `resume=UUID=... resume_offset=3490332` — гибернация в Btrfs swapfile (`/swap/swapfile`, 32 GiB, `resume_offset` сверен через `btrfs inspect-internal map-swapfile`).
-* `intel_idle.no_acpi=1` — переводит cpuidle на `acpi_idle` с более низкими порогами residency (`C2: 381→254 µs`, `C3/MWAIT 0x60: 3144→2096 µs`), что открывает вход в `PC6/PC8`.
+* `intel_idle.no_acpi=1` — на Raptor Lake-S/HX у `intel_idle` нет встроенной таблицы, поэтому запрет `_CST` переводит cpuidle на `acpi_idle` с более низкими порогами residency (`C2: 381→254 µs`, `C3/MWAIT 0x60: 3144→2096 µs`), что открывает вход в `PC6/PC8` (альтернатива с явным отключением `intel_idle` — `intel_idle.max_cstate=0`). Замерить C-states можно через `sudo loq-power hw bench`.
 
 ### `/etc/modprobe.d/`
 * **`/etc/modprobe.d/nvidia-power.conf`:** `options nvidia NVreg_EnableS0ixPowerManagement=1` (RTD3 / `D3cold` и `PreserveVideoMemoryAllocations=2` активны по умолчанию).
@@ -57,16 +57,16 @@
   * `PRF` (`performance`): `powersave` + `EPP=performance`, `max_perf=100`, `boost=1`, `hwp_dyn_boost=1`.
   * `BAL` (`balanced`, дефолт AC): `powersave` + `EPP=balance_performance`, `max_perf=100`, `boost=1`, `hwp_dyn_boost=1`.
   * `SAV` (`low`, дефолт BAT): `powersave` + `EPP=power`, `max_perf=38`, `boost=0`, `hwp_dyn_boost=0`. Дополнительно `loq-power` пиннит `user.slice` на **E-ядра (`12-19`)** и ставит **RAPL `12/20 Вт`** (при выходе в `balanced`/`performance` RAPL MSR + MMIO автоматически восстанавливаются, а `scaling_max_freq` разжимается до `4.7–4.9 ГГц`, обходя баг `intel_pstate` в ядре 7.3).
-* **Intel iGPU (`card1`):**
+* **Intel iGPU (автопоиск DRM `0x8086`):**
   * `PRF/BAL`: `base`, `300 / 1550 / 1550 МГц`.
   * `SAV`: `power_saving`, `300 / 500 / 500 МГц` (в простое `gt = 0.00 Вт`).
-* **PCIe / Runtime PM / SATA / Сеть / Аудио / USB:**
+* **PCIe / Runtime PM / Сеть / Аудио / USB:**
   * `PCIE_ASPM`: `default` (PRF) / `powersave` (BAL) / `powersupersave` (SAV).
-  * `RUNTIME_PM`: `on` (PRF) / `auto` (BAL/SAV), но `RUNTIME_PM_DENYLIST="00:01.0 01:00.0 01:00.1"` держит PEG010 + RTX 5060 + её HDMI-аудио в `auto` (`D3cold`) даже на проводе.
+  * `RUNTIME_PM`: `auto` на всех профилях (`PRF/BAL/SAV`), при этом `RUNTIME_PM_DENYLIST="00:01.0 01:00.0 01:00.1"` держит PEG010 + RTX 5060 + её HDMI-аудио вне контроля TLP, чтобы RTX 5060 оставалась в `auto` (`D3cold`) даже на проводе.
   * `SOUND_POWER_SAVE=1` на всех профилях + `SOUND_POWER_SAVE_CONTROLLER=Y` (держит `01:00.1` NVIDIA HDMI и `00:1f.3` Intel HDA в `D3cold`/`D3hot`).
   * `WIFI_PWR_ON_SAV=on`, `WOL_DISABLE=Y`, `DEVICES_TO_DISABLE_ON_SAV_NOT_IN_USE="bluetooth"` (пустой BT гасится на батарее → `1-14` уходит в `suspended`).
   * `USB_AUTOSUSPEND=1`, `USB_EXCLUDE_AUDIO=1`, `USB_EXCLUDE_BTUSB=0`, `USB_EXCLUDE_PHONE=0`.
-  * `SATA_LINKPWR=med_power_with_dipm`, `MAX_LOST_WORK_SECS_ON_SAV=60`.
+  * `MAX_LOST_WORK_SECS_ON_SAV=60`.
 
 ### Аппаратные фиксы C-states (автоматически поддерживаются `loq-power`)
 * **Realtek RTL8168H (`r8169`):** принудительное включение `l1_aspm`, `l1_1_aspm`, `l1_2_aspm`, `l1_1_pcipm`, `l1_2_pcipm` на старте, после переключений TLP, после выхода из сна и при смене Ethernet-линка (иначе контроллер блокирует `PC6/PC8`).
@@ -74,7 +74,7 @@
 * **Изоляция dGPU (вся сессия по умолчанию на Intel iGPU):**
   * `/etc/udev/rules.d/99-gpu-symlinks.rules` → `/dev/dri/intel-igpu`, `/dev/dri/nvidia-dgpu`.
   * `~/.config/uwsm/env` + `~/.config/uwsm/env-hyprland`: `AQ_DRM_DEVICES=/dev/dri/intel-igpu`, `VK_LOADER_DRIVERS_SELECT=*intel*`, `LIBVA_DRIVER_NAME=iHD`.
-  * Запуск игр и тяжёлого софта на RTX 5060: `~/.local/bin/prime-run` / `~/.local/bin/dgpu-run`.
+  * Запуск игр и тяжёлого софта на RTX 5060: `~/.local/bin/prime-run`.
 * **NVMe (`Micron 2500` + `S70 BLADE`):**
   * Оба диска укладываются в дефолтный APST 100 мс, `L1.2+` включён.
   * *Проблема `S70 BLADE` (InnoGrit IG5236):* SMART/hwmon-опросы (`sensors`, `smartctl`, `udisksd`) будят диск на **~+2.5–4 Вт**, причём прошивка продолжает рапортовать `PS4`, из-за чего обычный `set-feature -V 4` не срабатывает. Поэтому все наши скрипты и виджеты Noctalia никогда не читают `hwmon` NVMe, а демон `loq-power watch` автоматически ловит запуск/SMART-опросы `udisks2`, ждёт 12 с после закрытия GUI-файловых менеджеров, мягко останавливает `gvfs-udisks2-volume-monitor` + `udisks2.service` и переводит несмонтированный диск через `nvme reset + set-feature -V 4` в реальный `PS4` (20 мВт).
@@ -89,7 +89,7 @@
 * **`~/.config/hypr/config/misc.lua`:** `render.direct_scanout = 1` (полноэкранное видео и игры в обход композитора).
 * **Сон и гибернация (`~/.config/hypr/hypridle.conf` + `sleep.conf.d` + `logind.conf.d`):**
   * 150 с → яркость 15% + гасит подсветку клавиатуры; 300 с → lock; 360 с → `dpms off`;
-  * 600 с на батарее (проверяются и `ACAD`, и `ucsi-source-psy-*`) → `suspend-then-hibernate` (гибернация через 30 мин);
+  * 600 с на батарее (через `loq-power hw on-ac`, проверяются и `ACAD`, и USB-C PD) → `suspend-then-hibernate` (гибернация через 30 мин);
   * 1800 с на AC / USB-C PD → `suspend`. Закрытие крышки на батарее → `suspend-then-hibernate`.
 * **Noctalia:** все виджеты кэшируют состояние UI (не вызывают холостых перерисовок бара, сбивающих FBC и `PC8`), не используют встроенный `sysmon` для GPU и никогда не будят RTX 5060 из `D3cold`.
 * **LibreWolf (`~/.config/librewolf/librewolf/librewolf.overrides.cfg`):** `sessionstore.interval = 120000`, `dom.min_background_timeout_value = 5000`, `tabs.unloadOnLowMemory = true`.

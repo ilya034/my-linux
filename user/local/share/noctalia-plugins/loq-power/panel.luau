@@ -5,7 +5,7 @@
 
 local STATE_FILE = "/run/loq-power/state.json"
 local CONFIG_FILE = "/var/lib/loq-power/config.json"
-local EC_PROFILE = "/sys/class/platform-profile/platform-profile-0/profile"
+local RUNTIME_DIR = "/run/user/1000" -- Noctalia Luau sandbox has no os.getenv; adjust if UID != 1000
 local RAPL_PL1 = "/sys/class/powercap/intel-rapl:0/constraint_0_power_limit_uw"
 local RAPL_PL2 = "/sys/class/powercap/intel-rapl:0/constraint_1_power_limit_uw"
 local RAPL_PKG_ENERGY = "/sys/class/powercap/intel-rapl:0/energy_uj"
@@ -15,16 +15,22 @@ local RAPL_IGPU_MAX = "/sys/class/powercap/intel-rapl:0/intel-rapl:0:1/max_energ
 local WMI_DIR = "/sys/class/firmware-attributes/lenovo-wmi-other-0/attributes"
 local BAT_DIR = "/sys/class/power_supply/BAT1"
 local ACAD_PATH = "/sys/class/power_supply/ACAD/online"
-local USBC_PATH = "/sys/class/power_supply/ucsi-source-psy-USBC000:001/online"
+local USBC_PATHS = {
+    "/sys/class/power_supply/ucsi-source-psy-USBC000:001/online",
+    "/sys/class/power_supply/ucsi-source-psy-USBC000:002/online",
+}
 local DGPU_PCI = "/sys/bus/pci/devices/0000:01:00.0"
-local CPU_EPP = "/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference"
 local NO_TURBO = "/sys/devices/system/cpu/intel_pstate/no_turbo"
 
 local isOpen = false
 local coretempPath = nil
 local igpuDir = nil
+local ecProfilePath = nil
 local gpuPollInFlight = false
 local gpuStats = nil
+local gpuTick = 0
+local lastGpuPollTick = -10
+local gpuCooldownTicks = 4 -- adaptive backoff: 1 tick (~3s) under load, 4 ticks (~12s) idle for RTD3 D3cold
 local statusNote = nil
 local warmupDone = false
 
@@ -65,8 +71,32 @@ local function jsonString(raw, key)
     return raw:match('"' .. key .. '"%s*:%s*"([^"]*)"')
 end
 
+local function isUsbcOnline()
+    for _, p in ipairs(USBC_PATHS) do
+        if readSys(p) == "1" then
+            return true
+        end
+    end
+    return false
+end
+
 local function isOnAc()
-    return readSys(ACAD_PATH) == "1" or readSys(USBC_PATH) == "1"
+    return readSys(ACAD_PATH) == "1" or isUsbcOnline()
+end
+
+local function findEcProfilePath()
+    if ecProfilePath ~= nil then
+        return ecProfilePath
+    end
+    for i = 0, 3 do
+        local base = "/sys/class/platform-profile/platform-profile-" .. tostring(i)
+        if readSys(base .. "/name") == "lenovo-wmi-gamezone" then
+            ecProfilePath = base .. "/profile"
+            return ecProfilePath
+        end
+    end
+    ecProfilePath = "/sys/class/platform-profile/platform-profile-0/profile"
+    return ecProfilePath
 end
 
 local function findCoretempPath()
@@ -251,7 +281,7 @@ local function readBatteryWatts()
 end
 
 local function readUiOverride()
-    local ov = readSys("/run/user/1000/hypr-power-mode.override")
+    local ov = readSys(RUNTIME_DIR .. "/hypr-power-mode.override")
     if ov == "low" or ov == "full" then
         return ov
     end
@@ -260,16 +290,21 @@ end
 
 local render
 
-local function pollNvidiaIfActiveOnAc()
+local function pollNvidiaIfActiveOnAc(force)
     local rt = readSys(DGPU_PCI .. "/power/runtime_status")
     if rt == "suspended" or not isOnAc() then
         gpuStats = nil
+        gpuCooldownTicks = 4
         return
     end
     if gpuPollInFlight then
         return
     end
+    if not force and (gpuTick - lastGpuPollTick) < gpuCooldownTicks then
+        return
+    end
     gpuPollInFlight = true
+    lastGpuPollTick = gpuTick
     noctalia.runAsync(
         "nvidia-smi --query-gpu=temperature.gpu,utilization.gpu,power.draw,memory.used,memory.total --format=csv,noheader,nounits",
         function(res)
@@ -278,18 +313,27 @@ local function pollNvidiaIfActiveOnAc()
                 local line = trim(res.stdout)
                 local t, u, p, mu, mt = line:match("^([^,]+),%s*([^,]+),%s*([^,]+),%s*([^,]+),%s*(.+)$")
                 if tonumber(t) then
+                    local util = math.floor((tonumber(u) or 0) + 0.5)
+                    local watts = tonumber(p)
                     gpuStats = {
                         temp = math.floor(tonumber(t) + 0.5),
-                        util = math.floor((tonumber(u) or 0) + 0.5),
-                        watts = tonumber(p),
+                        util = util,
+                        watts = watts,
                         vramUsed = tonumber(mu),
                         vramTotal = tonumber(mt),
                     }
+                    if util >= 5 or (watts and watts >= 20) then
+                        gpuCooldownTicks = 1 -- ~3s under load
+                    else
+                        gpuCooldownTicks = 4 -- ~12s idle window so RTX 5060 can enter D3cold
+                    end
                     if isOpen then
                         render()
                     end
+                    return
                 end
             end
+            gpuCooldownTicks = 4
         end
     )
 end
@@ -323,31 +367,43 @@ render = function()
     end
 
     local acMains = readSys(ACAD_PATH) == "1"
-    local acUsbc = readSys(USBC_PATH) == "1"
+    local acUsbc = isUsbcOnline()
     local onAc = acMains or acUsbc
     local srcLabel = acMains and "AC (ACAD)" or (acUsbc and "USB-C PD" or "Батарея")
 
     local stateRaw = noctalia.readFile(STATE_FILE) or ""
     local cfgRaw = noctalia.readFile(CONFIG_FILE) or ""
-    local ec = readSys(EC_PROFILE)
+    local ec = readSys(findEcProfilePath())
     local mode = jsonString(stateRaw, "mode") or EC_TO_MODE[ec] or (onAc and "balanced" or "low")
     local tdp = (ec == "custom") and (jsonString(stateRaw, "tdp") or "custom") or nil
     local fnqTdp = jsonString(cfgRaw, "fnq_custom_tdp") or "game-cool"
 
     -- CPU & RAPL
     local cpuTemp = readCpuTempC()
-    local epp = readSys(CPU_EPP)
     local turboOn = readSys(NO_TURBO) == "0"
     local pl1Uw = readNum(RAPL_PL1)
     local pl2Uw = readNum(RAPL_PL2)
     local raplStr = (pl1Uw and pl2Uw)
             and string.format("%d/%d W", math.floor(pl1Uw / 1000000 + 0.5), math.floor(pl2Uw / 1000000 + 0.5))
         or "N/A"
-    local wmiPl1 = readSys(WMI_DIR .. "/ppt_pl1_spl/current_value")
-    local wmiPl2 = readSys(WMI_DIR .. "/ppt_pl2_sppt/current_value")
-    local wmiCl = readSys(WMI_DIR .. "/ppt_cpu_cl/current_value")
-    local wmiGpu = readSys(WMI_DIR .. "/gpu_nv_ctgp/current_value")
-    local wmiPpab = readSys(WMI_DIR .. "/gpu_nv_ppab/current_value")
+    local wmiLine
+    if ec == "custom" then
+        local wmiPl1 = readSys(WMI_DIR .. "/ppt_pl1_spl/current_value")
+        local wmiPl2 = readSys(WMI_DIR .. "/ppt_pl2_sppt/current_value")
+        local wmiCl = readSys(WMI_DIR .. "/ppt_cpu_cl/current_value")
+        local wmiGpu = readSys(WMI_DIR .. "/gpu_nv_ctgp/current_value")
+        local wmiPpab = readSys(WMI_DIR .. "/gpu_nv_ppab/current_value")
+        wmiLine = string.format(
+            "WMI (active): CPU %s/%sW (CL %sW)  ·  GPU %s+%sW",
+            wmiPl1 ~= "" and wmiPl1 or "?",
+            wmiPl2 ~= "" and wmiPl2 or "?",
+            wmiCl ~= "" and wmiCl or "?",
+            wmiGpu ~= "" and wmiGpu or "?",
+            wmiPpab ~= "" and wmiPpab or "?"
+        )
+    else
+        wmiLine = string.format("WMI: стоковые лимиты EC (%s)", ec ~= "" and ec or "N/A")
+    end
 
     -- GPU (iGPU + RTX 5060 RTD3-safe)
     local dir = findIgpuDir()
@@ -542,14 +598,7 @@ render = function()
             }),
         }),
         ui.label({
-            text = string.format(
-                "WMI лимиты: CPU %s/%sW (CL %sW)  ·  GPU %s+%sW",
-                wmiPl1 ~= "" and wmiPl1 or "?",
-                wmiPl2 ~= "" and wmiPl2 or "?",
-                wmiCl ~= "" and wmiCl or "?",
-                wmiGpu ~= "" and wmiGpu or "?",
-                wmiPpab ~= "" and wmiPpab or "?"
-            ),
+            text = wmiLine,
             fontSize = 11,
             color = "on_surface_variant",
         }),
@@ -608,10 +657,13 @@ end
 function onOpen()
     isOpen = true
     statusNote = nil
+    gpuTick = 0
+    lastGpuPollTick = -10
+    gpuCooldownTicks = 4
     resetDeltas()
     sampleCounters()
     noctalia.setUpdateInterval(400)
-    pollNvidiaIfActiveOnAc()
+    pollNvidiaIfActiveOnAc(true)
     render()
 end
 
@@ -628,14 +680,17 @@ function update()
     if not warmupDone then
         warmupDone = true
         noctalia.setUpdateInterval(3000)
+        render()
+        return
     end
-    pollNvidiaIfActiveOnAc()
+    gpuTick = gpuTick + 1
+    pollNvidiaIfActiveOnAc(false)
     render()
 end
 
 function onIpc(event, _payload)
     if event == "refresh" and isOpen then
-        pollNvidiaIfActiveOnAc()
+        pollNvidiaIfActiveOnAc(false)
         render()
     end
 end

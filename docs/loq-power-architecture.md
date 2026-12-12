@@ -1,6 +1,6 @@
 # Архитектура управления питанием (`loq-power`) и кастомизация Noctalia
 
-> Сводка самих системных оптимизаций (ядро, C-states, BIOS, TLP, NVMe, замеры ватт) находится в [loq-power-reference.md](file:///home/ilay034/loq-power-reference.md).
+> Сводка самих системных оптимизаций (ядро, C-states, BIOS, TLP, NVMe, замеры ватт) находится в [`loq-power-reference.md`](loq-power-reference.md).
 
 ---
 
@@ -32,7 +32,7 @@
 
 ---
 
-## 2. Шпаргалка по CLI (`loq-power`, алиас `loq-tdp`)
+## 2. Шпаргалка по CLI (`loq-power`)
 
 ```bash
 # Общая диагностика (без root, 100% no-wake для RTX 5060 и S70 BLADE)
@@ -63,6 +63,7 @@ loq-power hw r8169                   # принудительный ASPM L1/L1.1
 loq-power hw xhci-ltr [status|auto|ignore|restore]
 loq-power hw s70 [status|sleep|wake] [-f]
 loq-power hw on-ac                   # exit 0 если AC/USB-C PD, 1 если батарея
+loq-power hw bench [seconds]         # замер C-states (PC2..PC10) + RAPL + BAT1
 loq-power battery [status|conservation|full|fast]
 ```
 
@@ -74,47 +75,48 @@ loq-power battery [status|conservation|full|fast]
 Работает на едином цикле `select.poll()` с **0 wakeups/s** в простое и слушает 3 источника событий:
 1. **`gdbus monitor` (`org.freedesktop.UPower.PowerProfiles`, `ActiveProfile`):** реагирует на переключения из Noctalia, `tlpctl`, `loq-power mode` и авто-смену `AC ↔ BAT`.
    * Перед применением ASPM и RAPL ждёт `wait_for_tlp_settle()`, чтобы асинхронный `tlp` не перезатёр `r8169 L1.1/L1.2` политикой `PCIE_ASPM_ON_BAL=powersave`.
-   * При выходе из `low` проверяет **оба** лимита (`PL1` и `PL2`) в **обоих** доменах (MSR `intel-rapl:0` и MMIO `intel-rapl-mmio:0`) и восстанавливает из сохранённого в `/run/loq-power/state.json` снимка (`saved_rapl`), чтобы MMIO `PL2` не залипал на `20 W`.
-   * Не дёргает `nvme reset` S70 при обычных переключениях режимов (только на старте, выходе из сна, `hw sync` или при активном `udisks2`) — переключение проходит в ~3 раза быстрее.
+   * Все мутирующие операции (`sync`, `tdp`, `battery`) сериализованы кросс-процессным `flock` (`/run/loq-power/sync.lock`), а все внешние команды (`tlpctl`, `systemctl`, `busctl`, `nvme`) имеют таймауты, чтобы демон не зависал.
+   * При выходе из `low` проверяет **оба** лимита (`PL1` и `PL2`) в **обоих** доменах (MSR `intel-rapl:0` и MMIO `intel-rapl-mmio:0`) и восстанавливает из `/run/loq-power/state.json` (`saved_rapl`), не затирая уже поднятый EC `PL1`.
+   * Не дёргает `nvme reset` S70 при обычных переключениях режимов и `udev` AC↔BAT (`--no-s70-reset`) — только на старте, выходе из сна (`z99-loq-power`), явном `hw sync` или при активном `udisks2`.
 2. **`POLLPRI` на `/sys/class/platform-profile/platform-profile-0/profile` (двусторонняя синхронизация `Fn+Q`):**
    * **Debounce `300 мс`:** быстрые нажатия `Fn+Q+Q+Q` схлопываются в 1 финальный переход — промежуточные режимы (включая проход через `custom`) не запускаются.
-   * **Умный фильтр эха (`/run/loq-power/ec.echo`):** игнорирует только конкретный EC-профиль, записанный самим `tlp`/`loq-power`, но никогда не отбрасывает реальные нажатия пользователя.
+   * **Умный фильтр эха (`/run/loq-power/ec.echo`):** хранит множество ожидаемых EC-профилей (с отдельными TTL), игнорируя только эхо от `tlp`/`loq-power` и не теряя реальные нажатия пользователя.
    * **Пост-проверка после синка:** если `Fn+Q` нажали прямо во время применения предыдущего режима, демон перечитывает реальный EC и сразу подхватывает новое нажатие (с учётом того, что на батарее EC держит `balanced` при ОС `performance`).
    * При остановке `Fn+Q` на **`custom` (фиолетовый)** автоматически применяется последний выбранный TDP-пресет из `/var/lib/loq-power/config.json`.
    * **Мгновенная обратная связь в Noctalia:** демон сам находит `WAYLAND_DISPLAY` по `/run/user/<uid>/noctalia-wayland-*.sock`, сразу отправляет `noctalia msg plugin local/loq-power:status all set <mode>` и нативный центральный OSD `noctalia msg osd-show <glyph> <label>` ещё до завершения `tlp`, а по окончании шлёт `refresh`.
 3. **`dbus-monitor` на `org.freedesktop.UDisks2` (`NameOwnerChanged` + `SmartUpdated`):** не D-Bus-активирует выключенный `udisks2.service`; при появлении `udisks2` ждёт закрытия файловых менеджеров и завершения задач (`12 с` debounce + предохранитель от респавна), затем останавливает `gvfs-udisks2-volume-monitor` + `udisks2.service` и переводит несмонтированный `S70 BLADE` в `PS4`.
 
 ### Пользовательский демон `hypr-power-mode` (`hypr-power-mode.service`)
-* Исходник: [hypr-power-mode](file:///home/ilay034/.local/bin/hypr-power-mode), юнит: [hypr-power-mode.service](file:///home/ilay034/.config/systemd/user/hypr-power-mode.service).
+* Исходник: [`user/local/bin/hypr-power-mode`](../user/local/bin/hypr-power-mode), юнит: [`user/config/systemd/user/hypr-power-mode.service`](../user/config/systemd/user/hypr-power-mode.service).
 * `0 wakeups/s`: слушает `gdbus monitor` (`ActiveProfile`), `udevadm monitor --subsystem-match=power_supply` (fallback с поддержкой `ACAD` + USB-C PD) и Hyprland `.socket2.sock` (`configreloaded>>`).
+* Динамически читает текущий `scale` `eDP-1` из `hyprctl -j monitors` и пропускает лишний modeset `hl.monitor(...)`, если частота/разрешение уже совпадают с целевыми.
 * Режимы UI: `low` (`power-saver` → 60 Гц, VRR=1, без blur/shadow/anim, opacity 1.0, PipeWire quantum `1024`) и `full` (`balanced`/`performance` → 144 Гц, VRR=3, эффекты ON, opacity `0.95/0.85`, PipeWire quantum `0`).
 * Ручной override (`loq-power ui low|full`) сохраняется в `$XDG_RUNTIME_DIR/hypr-power-mode.override`, переживает reload конфига Hyprland и сбрасывается при `loq-power ui auto` или следующей смене `mode`.
 
 ### Карта файлов системы и установщика
-* Исходники и установщик лежат в `~/.local/share/loq-power-setup/`:
-  * [loq-power](file:///home/ilay034/.local/share/loq-power-setup/loq-power) → ставится в `/usr/local/bin/loq-power` (+ симлинки `loq-tdp`).
-  * [10-loq-15irx10.conf](file:///home/ilay034/.local/share/loq-power-setup/10-loq-15irx10.conf) → `/etc/tlp.d/10-loq-15irx10.conf`.
-  * [nvidia-powerd-no-cpufreq.conf](file:///home/ilay034/.local/share/loq-power-setup/nvidia-powerd-no-cpufreq.conf) → `/etc/systemd/system/nvidia-powerd.service.d/10-no-cpufreq-write.conf`.
-  * [install-unified-loq-power.sh](file:///home/ilay034/.local/share/loq-power-setup/install-unified-loq-power.sh) — единый идемпотентный установщик всех системных файлов:
-    * `/etc/systemd/system/loq-power.service` (`ExecStart=/usr/local/bin/loq-power watch`),
-    * `/etc/udev/rules.d/99-loq-power.rules` (`ATTR{type}!="Battery"` — и `ACAD`, и USB-C PD → `+1s` `hw sync auto -q`; PCI `10ec:8168` → `hw r8169 -q`),
-    * `/usr/lib/systemd/system-sleep/z99-loq-power` (`+2s` после сна → `hw sync auto -q`),
-    * `/etc/NetworkManager/dispatcher.d/99-loq-power` (смена линка Ethernet → `hw r8169 -q`),
-    * `/etc/sudoers.d/loq-power` (проверяется `visudo -cf`; разрешает без пароля `tdp *`, `battery *`, `cpu *`, `gpu powerd *`, `ec *` для 1-клик кнопок в Noctalia и CLI).
+* Единый источник правды — каталоги `loq-power/`, `system/` и `user/`, а установку выполняет [`install.sh`](../install.sh) (`--all`, `--power`, `--kernel`, `--swap`, `--system`, `--user`):
+  * [`loq-power/loq-power`](../loq-power/loq-power) → `/usr/local/bin/loq-power`.
+  * [`system/etc/tlp.d/10-loq-15irx10.conf`](../system/etc/tlp.d/10-loq-15irx10.conf) → `/etc/tlp.d/10-loq-15irx10.conf`.
+  * [`system/etc/systemd/system/nvidia-powerd.service.d/10-no-cpufreq-write.conf`](../system/etc/systemd/system/nvidia-powerd.service.d/10-no-cpufreq-write.conf) → `/etc/systemd/system/nvidia-powerd.service.d/10-no-cpufreq-write.conf`.
+  * [`system/etc/systemd/system/loq-power.service`](../system/etc/systemd/system/loq-power.service) (`ExecStart=/usr/local/bin/loq-power watch`, `WantedBy=multi-user.target`).
+  * [`system/etc/udev/rules.d/99-loq-power.rules`](../system/etc/udev/rules.d/99-loq-power.rules) (`--unit=loq-power-hw-sync`, `hw sync auto -q --no-s70-reset`; PCI `10ec:8168` → `hw r8169 -q`).
+  * [`system/usr/lib/systemd/system-sleep/z99-loq-power`](../system/usr/lib/systemd/system-sleep/z99-loq-power) (`+2s` после сна → `hw sync auto -q` с полным усыплением S70).
+  * [`system/etc/NetworkManager/dispatcher.d/99-loq-power`](../system/etc/NetworkManager/dispatcher.d/99-loq-power) (смена линка Ethernet → `hw r8169 -q`).
+  * `/etc/sudoers.d/loq-power` (генерируется `install.sh --power` и проверяется `visudo -cf`; разрешает без пароля `tdp *`, `battery *`, `cpu *`, `gpu powerd *`, `ec *`).
 * Runtime-состояние и постоянный конфиг:
   * `/run/loq-power/state.json` — текущий режим, активный TDP-пресет, снимок `saved_rapl` (`0644`, читается без `root` и из Noctalia).
   * `/var/lib/loq-power/config.json` — постоянный выбор `fnq_custom_tdp` (переживает перезагрузку).
-* Хоткей Hyprland ([binds.lua](file:///home/ilay034/.config/hypr/config/binds.lua#L120)): `SUPER + SHIFT + P` → `loq-power mode cycle` (наряду с `Fn+Q`; полезен на батарее, где EC блокирует красный `performance`).
+* Хоткей Hyprland (`~/.config/hypr/config/binds.lua`): `SUPER + SHIFT + P` → `loq-power mode cycle` (наряду с `Fn+Q`; полезен на батарее, где EC блокирует красный `performance`).
 
 ---
 
 ## 4. Кастомизация Noctalia v5.7
 
 ### Конфиг, варианты и важное правило дроп-инов
-* **Важно:** Noctalia подгружает **все** `*.toml` файлы из корня `~/.config/noctalia/` по алфавиту как накладываемые слои. Поэтому в корне лежит только рабочий [config.toml](file:///home/ilay034/.config/noctalia/config.toml), а альтернативные конфиги и бэкап хранятся в подпапке `~/.config/noctalia/variants/`:
-  * [config.variant1-2capsules.toml](file:///home/ilay034/.config/noctalia/variants/config.variant1-2capsules.toml) *(активен)* — 2 капсулы: слева `[loq_cpu | smart_gpu]`, справа `[loq_power | battery_power]`.
-  * [config.variant2-minimal-panel.toml](file:///home/ilay034/.config/noctalia/variants/config.variant2-minimal-panel.toml) — ультра-минимальный бар (слева только `launcher` + `clock`, справа `[loq_power | battery_power]`, вся телеметрия в выпадающей панели).
-  * [config.backup-before-redesign.toml](file:///home/ilay034/.config/noctalia/variants/config.backup-before-redesign.toml) — исходный конфиг до переделки.
+* **Важно:** Noctalia подгружает **все** `*.toml` файлы из корня `~/.config/noctalia/` по алфавиту как накладываемые слои. Поэтому в корне лежит только рабочий [`user/config/noctalia/config.toml`](../user/config/noctalia/config.toml), а альтернативные варианты и бэкап хранятся в подпапке `~/.config/noctalia/variants/`:
+  * `config.variant1-2capsules.toml` *(активен)* — 2 капсулы: слева `[loq_cpu | smart_gpu]`, справа `[loq_power | battery_power]`.
+  * `config.variant2-minimal-panel.toml` — ультра-минимальный бар (слева только `launcher` + `clock`, справа `[loq_power | battery_power]`, вся телеметрия в выпадающей панели).
+  * `config.backup-before-redesign.toml` — исходный конфиг до переделки.
 * Переключение вариантов с горячей перезагрузкой:
   ```bash
   cp ~/.config/noctalia/variants/config.variant2-minimal-panel.toml ~/.config/noctalia/config.toml && noctalia msg config-reload
@@ -126,25 +128,25 @@ loq-power battery [status|conservation|full|fast]
 
 Все плагины работают без пробуждения RTX 5060 из `D3cold` и без чтения NVMe `hwmon`, кэшируют состояние UI (минимум перерисовок для FBC/`PC8`) и открывают общую панель управления по ЛКМ:
 
-1. **`local/loq-power`** (`plugin_api = 42`, [plugin.toml](file:///home/ilay034/.local/share/noctalia-plugins/loq-power/plugin.toml)) — 3 entry-точки:
-   * **`status`** ([widget.luau](file:///home/ilay034/.local/share/noctalia-plugins/loq-power/widget.luau)):
+1. **`local/loq-power`** (`plugin_api = 42`, [`plugin.toml`](../user/local/share/noctalia-plugins/loq-power/plugin.toml)) — 3 entry-точки:
+   * **`status`** ([`widget.luau`](../user/local/share/noctalia-plugins/loq-power/widget.luau)):
      * Бейдж активного режима/TDP с цветом темы (`Low` / `Bal` / `Perf` / `Game` / `Max` / `CPU+`).
-     * Читает `/run/loq-power/state.json` + sysfs без форков; фоновый тик 15 с (AC) / 25 с (BAT), но реальные обновления приходят мгновенно по IPC (`onIpc("set", ...)` и `onIpc("refresh")`).
+     * Читает `/run/loq-power/state.json` + sysfs без форков (WMI читает только в `custom`); фоновый тик 15 с (AC) / 25 с (BAT), реальные обновления приходят мгновенно по IPC (`onIpc("set", ...)` и `onIpc("refresh")`).
      * **ЛКМ** — открывает панель `local/loq-power:panel`.
-     * **ПКМ** — оптимистично (0 мс задержки) переключает бейдж и запускает `loq-power mode <next>`.
-   * **`cpu`** ([cpu.luau](file:///home/ilay034/.local/share/noctalia-plugins/loq-power/cpu.luau)):
+     * **ПКМ** — оптимистично (0 мс задержки, с защитой от двойного клика) переключает бейдж и запускает `loq-power mode <next>`.
+   * **`cpu`** ([`cpu.luau`](../user/local/share/noctalia-plugins/loq-power/cpu.luau)):
      * Объединённый блок **CPU + RAM** (`46° · 9.4G`): ищет `coretemp` по `hwmon*/name` (никогда не читает `temp1_input` NVMe) + читает `/proc/meminfo` и дельту `/proc/stat` (0 форков, тик 4 с AC / 10 с BAT).
      * Tooltip: CPU %, CPU °C, Turbo, EPP, Intel RAPL, RAM GiB/%, Swap/zswap.
-   * **`panel`** ([panel.luau](file:///home/ilay034/.local/share/noctalia-plugins/loq-power/panel.luau)):
+   * **`panel`** ([`panel.luau`](../user/local/share/noctalia-plugins/loq-power/panel.luau)):
      * Выпадающая интерактивная панель-дашборд (`width = 430`, `height = "content"`, `max_height = 560`, `placement = "attached"`).
-     * Обновляется **только пока открыта** (`onOpen` → быстрый первый замер 400 мс, далее тик 3 с; `onClose` → `setUpdateInterval(0)`, 0 нагрузки в фоне).
-     * Содержит: кнопки 3 режимов (`Low`/`Balanced`/`Perf`), кнопки custom TDP (`game-cool`/`max`/`cpu-max`/`stock`) + текущие WMI-лимиты, карточку RTD3-safe телеметрии (CPU % + °C + Package Вт + RAPL, Intel iGPU % по `rc6_residency_ms` + частоты/`RC6` + Uncore Вт + SLPC-профиль с автопоиском DRM `0x8086`, RTX 5060 `D3cold` или °C/%/Вт + шкала **VRAM**, шкала **RAM** + Swap), кнопки экрана (`Auto`/`60Hz`/`144Hz`) и зарядки АКБ (`80% Eco`/`100% Full`).
-2. **`local/smart-gpu`** v3 ([widget.luau](file:///home/ilay034/.local/share/noctalia-plugins/smart-gpu/widget.luau)):
+     * Обновляется **только пока открыта** (`onOpen` → быстрый первый замер 400 мс, далее тик 3 с; `onClose` → `setUpdateInterval(0)`, 0 нагрузки в фоне), а опрос `nvidia-smi` на AC использует адаптивный backoff (3 с под нагрузкой / 12 с в простое, не мешая RTX 5060 уходить в `D3cold`).
+     * Содержит: кнопки 3 режимов (`Low`/`Balanced`/`Perf`), кнопки custom TDP (`game-cool`/`max`/`cpu-max`/`stock`) + текущие WMI-лимиты, карточку RTD3-safe телеметрии (CPU % + °C + Package Вт + RAPL, Intel iGPU % по `rc6_residency_ms` + частоты/`RC6` + GT/iGPU Вт + SLPC-профиль с автопоиском DRM `0x8086`, RTX 5060 `D3cold` или °C/%/Вт + шкала **VRAM**, шкала **RAM** + Swap), кнопки экрана (`Auto`/`60Hz`/`144Hz`) и зарядки АКБ (`80% Eco`/`100% Full`).
+2. **`local/smart-gpu`** v3 (`plugin_api = 42`, [`widget.luau`](../user/local/share/noctalia-plugins/smart-gpu/widget.luau)):
    * Автоматически находит DRM-карту Intel (`0x8086`) и считает загрузку iGPU `%` по дельте `rc6_residency_ms` + `/proc/uptime` (0 форков).
    * В `D3cold` — компактная приглушённая иконка `gpu-usage` без текста (0 перерисовок бара), в tooltip — **живые `%` и частоты/RC6 встройки Intel UHD** + статус `RTX 5060: D3cold (спит, ~0 Вт)`.
    * При активности RTX 5060 на AC — показывает **`58° · 3.4G`** (температура + **VRAM** из одного асинхронного вызова `nvidia-smi` с адаптивным backoff 3 с / 12 с), в tooltip — RTX 5060 (`°C | % | Вт | VRAM`) + живые `%` и частоты Intel UHD iGPU.
    * На батарее NVML-опрос отключён, чтобы dGPU максимально быстро возвращалась в `D3cold`.
-3. **`local/battery-power`** v2 ([widget.luau](file:///home/ilay034/.local/share/noctalia-plugins/battery-power/widget.luau)):
+3. **`local/battery-power`** v2 (`plugin_api = 42`, [`widget.luau`](../user/local/share/noctalia-plugins/battery-power/widget.luau)):
    * Единый виджет `%` + `Вт` с поддержкой `ACAD` и USB-C PD (`78% · 7.4W` на батарее, `78% · +42W` при зарядке, `78%` с иконкой `battery-eco` при Conservation ~80%).
    * Обновляется также по push-событию `onIpc("refresh")` при смене режима зарядки.
 
