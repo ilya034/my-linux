@@ -16,7 +16,7 @@ entry = "cpu.luau"
 [[panel]]
 id = "panel"
 entry = "panel.luau"
-width = 430
+width = 460
 height = "content"
-max_height = 560
+max_height = 720
 placement = "attached"

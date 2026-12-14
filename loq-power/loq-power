@@ -1377,9 +1377,6 @@ def set_tlp_profile(profile: str, wait_settle: bool = True, quiet: bool = False)
         if not quiet:
             print(f"[OK] TLP profile already {profile}")
         return False
-    expected_mode = TLP_TO_MODE.get(profile)
-    if expected_mode:
-        mark_ec_echo(MODE_TO_EC[expected_mode], 3.5, replace=False)
     if shutil.which("tlpctl"):
         res = run_cmd(["tlpctl", "set", profile], timeout=10.0)
         if res.returncode == 0:
@@ -1686,6 +1683,27 @@ def set_battery_mode(mode: str) -> None:
 # Layer 2: Unified Mode Sync & Custom TDP Layer
 # ---------------------------------------------------------------------------
 
+def sync_ec_profile_safe(profile_name: str, quiet: bool = False) -> None:
+    """Write Lenovo EC platform_profile if needed, never aborting the watch daemon on firmware refusal."""
+    pdir = find_platform_profile_dir()
+    if not pdir:
+        return
+    cur = read_text(pdir / "profile", "")
+    if cur == profile_name:
+        return
+    choices = read_text(pdir / "choices", "").split()
+    if choices and profile_name not in choices:
+        return
+    mark_ec_echo(profile_name, 2.5, replace=True)
+    try:
+        write_text(pdir / "profile", profile_name)
+        if not quiet:
+            print(f"[OK] Lenovo EC profile ({read_text(pdir / 'name')}) -> {profile_name}")
+    except OSError as exc:
+        if not quiet:
+            print(f"[WARN] Lenovo EC profile -> {profile_name} skipped ({exc})", file=sys.stderr)
+
+
 def sync_for_mode(
     mode: str,
     quiet: bool = False,
@@ -1694,13 +1712,20 @@ def sync_for_mode(
 ) -> None:
     """Apply complete hardware stack matching a top-level mode (`low`, `balanced`, `performance`)."""
     mode = normalize_mode(mode)
+    ec_target = MODE_TO_EC[mode]
     with sync_lock():
-        mark_ec_echo(MODE_TO_EC[mode], 2.5, replace=True)
-        # Let async `tlp` finish writing platform_profile / pcie_aspm before we enforce ASPM & RAPL
+        if mode == "low":
+            snapshot_stock_rapl_if_uncapped()
+
+        # loq-power owns Lenovo EC platform_profile (TLP has PLATFORM_PROFILE_ON_*="" );
+        # switch EC immediately so the keyboard LED updates without waiting for `tlp`.
+        mark_ec_echo(ec_target, 2.5, replace=True)
+        sync_ec_profile_safe(ec_target, quiet=quiet)
+
+        # Let async `tlp` finish writing pcie_aspm / cpufreq before we enforce ASPM & RAPL
         wait_for_tlp_settle(timeout_s=2.0)
 
         if mode == "low":
-            snapshot_stock_rapl_if_uncapped()
             set_cores_mode("ecores", quiet=quiet)
             set_rapl(*LOW_RAPL_WATTS, quiet=quiet)
             apply_xhci_ltr("ignore", quiet=quiet)
@@ -1727,7 +1752,7 @@ def sync_for_mode(
         set_nvidia_powerd(want_powerd, quiet=quiet)
 
         # Refresh short echo window after potentially slow sync/S70 reset
-        mark_ec_echo(MODE_TO_EC[mode], 1.5, replace=True)
+        mark_ec_echo(ec_target, 1.5, replace=True)
 
 
 def cmd_sync(target: str = "auto", quiet: bool = False, sleep_s70: bool = True) -> None:
@@ -1829,10 +1854,17 @@ def cmd_tdp_apply(
 
         need_tlp_switch = (read_tlp_profile() != tlp_target)
         if need_tlp_switch:
-            mark_watch_suppress(6.0, expected_ec=MODE_TO_EC[base_mode], tlp_profile=tlp_target)
+            mark_watch_suppress(6.0, expected_ec=None, tlp_profile=tlp_target)
             mark_ec_echo("custom", 6.0, replace=False)
         else:
             mark_ec_echo("custom", 3.0)
+
+        # Update state and switch EC -> custom immediately (TLP has PLATFORM_PROFILE_ON_*=""
+        # so the LED goes straight to purple without a red performance flash).
+        update_state(mode=base_mode, tdp=preset_name, tdp_desc=cfg["desc"], rapl_override=None)
+        set_ec_profile("custom")
+        set_wmi_values(cfg["wmi"])
+
         set_tlp_profile(tlp_target, wait_settle=True)
 
         # Ensure clean base CPU/hardware state without touching EC back away from custom
@@ -1843,12 +1875,7 @@ def cmd_tdp_apply(
         if sleep_s70 or is_udisks2_active():
             sleep_unmounted_s70_ps4()
 
-        # Update state BEFORE switching EC -> custom so `watch` and Noctalia never see EC=custom with tdp=None
-        update_state(mode=base_mode, tdp=preset_name, tdp_desc=cfg["desc"], rapl_override=None)
-        set_ec_profile("custom")
-        set_wmi_values(cfg["wmi"])
-
-        # Verify EC wasn't overwritten by async TLP
+        # Safety net: if an older TLP config without PLATFORM_PROFILE_ON_*="" is still installed
         pdir = find_platform_profile_dir()
         if pdir and read_text(pdir / "profile") != "custom":
             set_ec_profile("custom")

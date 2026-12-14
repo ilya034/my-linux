@@ -33,6 +33,7 @@ local gpuTick = 0
 local lastGpuPollTick = -10
 local gpuCooldownTicks = 4 -- adaptive backoff: 1 tick (~3s) under load, 4 ticks (~12s) idle for RTD3 D3cold
 local statusNote = nil
+local errorNote = nil
 local openTicks = 0
 local openSession = 0
 local nativeTicksWorking = false
@@ -439,6 +440,7 @@ local function runCmd(cmd, note, optPatch, keepUntilRefresh, scope)
         setOptimistic(optPatch, keepUntilRefresh and 4500 or 2500)
     end
     statusNote = note
+    errorNote = nil
     render()
     noctalia.runAsync(cmd, function(res)
         if mySeq ~= cmdSeq then
@@ -447,9 +449,11 @@ local function runCmd(cmd, note, optPatch, keepUntilRefresh, scope)
         if res and res.exitCode ~= 0 then
             clearOptimistic(scope or "all")
             local err = trim(res.stderr or res.stdout or "")
-            statusNote = "Ошибка: " .. (err ~= "" and err or ("exit " .. tostring(res.exitCode)))
+            statusNote = nil
+            errorNote = "Ошибка: " .. (err ~= "" and err or ("exit " .. tostring(res.exitCode)))
         else
             statusNote = nil
+            errorNote = nil
             if not keepUntilRefresh then
                 clearOptimistic(scope)
             end
@@ -529,7 +533,7 @@ render = function()
                 and string.format("%s+%sW", wmiGpu ~= "" and wmiGpu or "?", wmiPpab)
             or string.format("%sW", wmiGpu ~= "" and wmiGpu or "?")
         wmiLine = string.format(
-            "WMI (active): CPU %s/%sW (CL %sW)  ·  GPU %s",
+            "WMI: CPU %s/%sW (CL %sW) · GPU %s",
             wmiPl1 ~= "" and wmiPl1 or "?",
             wmiPl2 ~= "" and wmiPl2 or "?",
             wmiCl ~= "" and wmiCl or "?",
@@ -711,7 +715,10 @@ render = function()
         ui.row({ gap = 8, align = "center" }, {
             ui.glyph({ name = "bolt", color = "primary", size = 18 }),
             ui.column({ gap = 2 }, {
-                ui.label({ text = "Lenovo LOQ 15IRX10", fontSize = 15, fontWeight = "bold", color = "on_surface" }),
+                ui.row({ gap = 8, align = "center" }, {
+                    ui.label({ text = "Lenovo LOQ 15IRX10", fontSize = 15, fontWeight = "bold", color = "on_surface" }),
+                    statusNote and ui.label({ text = "· " .. statusNote, fontSize = 11, color = "tertiary" }) or nil,
+                }),
                 ui.label({ text = batLine, fontSize = 12, color = "on_surface_variant" }),
             }),
         }),
@@ -788,7 +795,7 @@ render = function()
 
         -- Section 3: Live Telemetry
         ui.label({ text = "Телеметрия (RTD3-safe)", fontSize = 12, fontWeight = "bold", color = "on_surface_variant" }),
-        ui.column({ fill = "surface_container", radius = 10, padding = 10, gap = 6 }, telemetryChildren),
+        ui.column({ fill = "surface_container", radius = 10, padding = 8, gap = 4 }, telemetryChildren),
 
         ui.separator({ thickness = 1 }),
 
@@ -858,11 +865,11 @@ render = function()
         )
     end
 
-    if statusNote then
-        table.insert(rootChildren, ui.label({ text = statusNote, fontSize = 11, color = "tertiary" }))
+    if errorNote then
+        table.insert(rootChildren, ui.label({ text = errorNote, fontSize = 11, color = "error" }))
     end
 
-    panel.render(ui.column({ gap = 8, padding = 14 }, rootChildren))
+    panel.render(ui.column({ gap = 6, padding = 12 }, rootChildren))
 end
 
 local function setPanelTicks(enabled)
@@ -895,6 +902,7 @@ function onOpen()
     openSession = openSession + 1
     local sid = openSession
     statusNote = nil
+    errorNote = nil
     gpuTick = 0
     lastGpuPollTick = -10
     gpuCooldownTicks = 4

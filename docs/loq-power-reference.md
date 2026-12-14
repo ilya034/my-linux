@@ -54,6 +54,7 @@
 
 ### TLP (`/etc/tlp.d/10-loq-15irx10.conf`)
 * Автопереключение `TLP_AUTO_SWITCH=1`: на сети (**`AC / USB-C PD`**) по умолчанию включается тихий **`balanced`** (`BAL`), на батарее — **`low`** (`SAV`).
+* **Lenovo EC `platform_profile`:** `PLATFORM_PROFILE_ON_PRF/BAL/SAV=""` (явно пустые строки для перекрытия `/usr/share/tlp/defaults.conf`) — EC-профилем управляет исключительно `loq-power`, что убирает красную вспышку диода при переходе `balanced → custom` и исключает гонки TLP ↔ `loq-power`.
 * **CPU (`intel_pstate` HWP):**
   * `PRF` (`performance`): `powersave` + `EPP=performance`, `max_perf=100`, `boost=1`, `hwp_dyn_boost=1`.
   * `BAL` (`balanced`, дефолт AC): `powersave` + `EPP=balance_performance`, `max_perf=100`, `boost=1`, `hwp_dyn_boost=1`.
