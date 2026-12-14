@@ -36,7 +36,7 @@ thickness = 35
     border = ""
     fill = "on_secondary"
     id = "g3"
-    members = [ "notifications", "network", "input_volume", "volume" ]
+    members = [ "notifications", "network", "input_volume", "volume", "keyboard_layout" ]
     opacity = 1.0
     padding = 6.0
 
@@ -169,6 +169,10 @@ type = "volume"
 [widget.volume]
 color = "secondary"
 show_label = false
+
+[widget.keyboard_layout]
+color = "secondary"
+hide_when_single_layout = false
 
 [widget.workspaces]
 active_pill_size = 2.5
