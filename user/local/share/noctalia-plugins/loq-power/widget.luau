@@ -159,7 +159,8 @@ function update()
         local wmiGpu = readSys(WMI_DIR .. "/gpu_nv_ctgp/current_value")
         local wmiPpab = readSys(WMI_DIR .. "/gpu_nv_ppab/current_value")
         if wmiPl1 ~= "" and wmiGpu ~= "" then
-            table.insert(lines, string.format("WMI: CPU %s/%sW | GPU %s+%sW", wmiPl1, wmiPl2, wmiGpu, wmiPpab))
+            local gpuWmi = wmiPpab ~= "" and string.format("%s+%sW", wmiGpu, wmiPpab) or (wmiGpu .. "W")
+            table.insert(lines, string.format("WMI: CPU %s/%sW | GPU %s", wmiPl1, wmiPl2, gpuWmi))
         end
     end
     table.insert(lines, "ЛКМ — панель управления | ПКМ — следующий режим")
@@ -206,8 +207,12 @@ function onRightClick()
     -- Update bar badge immediately (0ms perceived lag), then run mode switch async
     local nxt = NEXT_MODE[currentDisplayedMode] or "balanced"
     applyOptimisticStyle(nxt)
-    noctalia.runAsync("loq-power mode " .. nxt, function()
+    noctalia.runAsync("loq-power mode " .. nxt, function(res)
         switchInFlight = false
-        update()
+        -- `loq-power watch` pushes `refresh` via IPC once TLP + hardware sync finish;
+        -- calling update() immediately would read stale EC/state and flicker back to the old mode.
+        if res and res.exitCode ~= 0 then
+            update()
+        end
     end)
 end

@@ -10,7 +10,7 @@
 
 1. **Верхнеуровневый режим (`loq-power mode`)** — ровно 3 базовых режима (`low`, `balanced`, `performance`), синхронных во всех точках входа: **`Fn+Q`**, **`SUPER + SHIFT + P`**, **панель/виджет Noctalia**, **`tlpctl`**, **CLI** и авто-переключение **`AC / USB-C PD ↔ BAT`**.
 2. **Custom TDP / TGP (`loq-power tdp`)** — отдельный слой лимитов мощности поверх базового режима (переводит EC Lenovo в `custom`, сохраняет активный мод в `/run/loq-power/state.json`, запоминает последний выбранный пресет для `Fn+Q → custom` в `/var/lib/loq-power/config.json` и чисто сбрасывается при смене режима или питания).
-3. **Прямое управление по категориям** — подкоманды `ec`, `cpu`, `gpu`, `ui`, `hw`, `battery` для точечных действий.
+3. **Прямое управление по категориям** — подкоманды `ec`, `fan`, `cpu`, `gpu`, `ui`, `hw`, `battery` для точечных действий.
 4. **Фоновая гигиена железа (`loq-power watch` + хуки)** — `0 wakeups/s` в простое: `r8169 ASPM`, автосон `S70 BLADE`, авто-разжатие `scaling_max_freq`, `XHCI LTR`.
 
 ### Таблица 3 верхнеуровневых режимов
@@ -48,11 +48,12 @@ loq-power tdp list                   # список пресетов (отмеч
 loq-power tdp apply game-cool|max|cpu-max
 loq-power tdp stock                  # сбросить custom обратно в сток
 loq-power tdp default [game-cool|max|cpu-max]  # пресет для Fn+Q -> custom
-loq-power tdp set --pl1 60 --pl2 100 --cl 45 --gpu 95 --ppab 15
+loq-power tdp set --pl1 60 --pl2 100 --cl 45 --cpu-temp 85 --gpu 95 --ppab 15 --gpu-temp 80
 loq-power tdp rapl 20 35             # ручной Intel RAPL (MSR + MMIO)
 
 # Управление по отдельным категориям
 loq-power ec [status|low-power|balanced|performance|max-power|custom]
+loq-power fan [status|auto|<rpm>|<rpm1> <rpm2>]  # обороты кулеров через lenovo_wmi_other hwmon
 loq-power cpu cores [all|ecores|2p8e]
 loq-power cpu unclamp                # принудительно разжать scaling_max_freq
 loq-power gpu status [--all]         # PCIe D3cold цепочка + процессы на dGPU
@@ -102,7 +103,7 @@ loq-power battery [status|conservation|full|fast]
   * [`system/etc/udev/rules.d/99-loq-power.rules`](../system/etc/udev/rules.d/99-loq-power.rules) (`--unit=loq-power-hw-sync`, `hw sync auto -q --no-s70-reset`; PCI `10ec:8168` → `hw r8169 -q`).
   * [`system/usr/lib/systemd/system-sleep/z99-loq-power`](../system/usr/lib/systemd/system-sleep/z99-loq-power) (`+2s` после сна → `hw sync auto -q` с полным усыплением S70).
   * [`system/etc/NetworkManager/dispatcher.d/99-loq-power`](../system/etc/NetworkManager/dispatcher.d/99-loq-power) (смена линка Ethernet → `hw r8169 -q`).
-  * `/etc/sudoers.d/loq-power` (генерируется `install.sh --power` и проверяется `visudo -cf`; разрешает без пароля `tdp *`, `battery *`, `cpu *`, `gpu powerd *`, `ec *`).
+  * `/etc/sudoers.d/loq-power` (генерируется `install.sh --power` и проверяется `visudo -cf`; разрешает без пароля `tdp *`, `fan *`, `battery *`, `cpu *`, `gpu powerd *`, `ec *`).
 * Runtime-состояние и постоянный конфиг:
   * `/run/loq-power/state.json` — текущий режим, активный TDP-пресет, снимок `saved_rapl` (`0644`, читается без `root` и из Noctalia).
   * `/var/lib/loq-power/config.json` — постоянный выбор `fnq_custom_tdp` (переживает перезагрузку).
@@ -140,7 +141,7 @@ loq-power battery [status|conservation|full|fast]
    * **`panel`** ([`panel.luau`](../user/local/share/noctalia-plugins/loq-power/panel.luau)):
      * Выпадающая интерактивная панель-дашборд (`width = 430`, `height = "content"`, `max_height = 560`, `placement = "attached"`).
      * Обновляется **только пока открыта** (`onOpen` → быстрый первый замер 400 мс, далее тик 3 с; `onClose` → `setUpdateInterval(0)`, 0 нагрузки в фоне), а опрос `nvidia-smi` на AC использует адаптивный backoff (3 с под нагрузкой / 12 с в простое, не мешая RTX 5060 уходить в `D3cold`).
-     * Содержит: кнопки 3 режимов (`Low`/`Balanced`/`Perf`), кнопки custom TDP (`game-cool`/`max`/`cpu-max`/`stock`) + текущие WMI-лимиты, карточку RTD3-safe телеметрии (CPU % + °C + Package Вт + RAPL, Intel iGPU % по `rc6_residency_ms` + частоты/`RC6` + GT/iGPU Вт + SLPC-профиль с автопоиском DRM `0x8086`, RTX 5060 `D3cold` или °C/%/Вт + шкала **VRAM**, шкала **RAM** + Swap), кнопки экрана (`Auto`/`60Hz`/`144Hz`) и зарядки АКБ (`80% Eco`/`100% Full`).
+     * Содержит: кнопки 3 режимов (`Low`/`Balanced`/`Perf`), кнопки custom TDP (`game-cool`/`max`/`cpu-max`/`stock`) + текущие WMI-лимиты, карточку RTD3-safe телеметрии (CPU % + °C + Package Вт + RAPL, Intel iGPU % по `rc6_residency_ms` + частоты/`RC6` + GT/iGPU Вт + SLPC-профиль с автопоиском DRM `0x8086`, RTX 5060 `D3cold` или °C/%/Вт + шкала **VRAM**, живые обороты **кулеров** `lenovo_wmi_other`, шкала **RAM** + Swap), кнопки экрана (`Auto`/`60Hz`/`144Hz`), зарядки АКБ (`80% Eco`/`100% Full`) и кулеров (`Auto`/`2500`/`3500`/`4500`).
 2. **`local/smart-gpu`** v3 (`plugin_api = 42`, [`widget.luau`](../user/local/share/noctalia-plugins/smart-gpu/widget.luau)):
    * Автоматически находит DRM-карту Intel (`0x8086`) и считает загрузку iGPU `%` по дельте `rc6_residency_ms` + `/proc/uptime` (0 форков).
    * В `D3cold` — компактная приглушённая иконка `gpu-usage` без текста (0 перерисовок бара), в tooltip — **живые `%` и частоты/RC6 встройки Intel UHD** + статус `RTX 5060: D3cold (спит, ~0 Вт)`.

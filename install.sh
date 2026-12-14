@@ -21,8 +21,8 @@ Components (may be combined; defaults to --power if none given):
   --all      Install everything (power + kernel + swap + system + user)
   --power    Install loq-power CLI/daemon, TLP config, nvidia-powerd drop-in,
              udev/sleep/NM hooks, and passwordless sudoers
-  --kernel   Install modprobe.d (i915, nvidia, blacklist xe), GPU udev symlinks,
-             and Limine cpuidle param (rebuilds initramfs)
+  --kernel   Install modprobe.d (i915, nvidia, lenovo-wmi-fans, blacklist xe),
+             GPU udev symlinks, and Limine cpuidle param (rebuilds initramfs)
   --swap     Install sysctl swap tuning, zram mask, runtime zswap shrinker=N,
              and Limine zswap/resume_offset check (rebuilds initramfs)
   --system   Install scx_loader, logind lid policy, sleep hibernate delay,
@@ -104,8 +104,8 @@ install_power() {
     local sudoers_tmp
     sudoers_tmp="$(mktemp)"
     cat <<EOF > "$sudoers_tmp"
-# Allow $USER_NAME passwordless 1-click TDP, battery, CPU & powerd switching via loq-power (Noctalia / CLI)
-$USER_NAME ALL=(root) NOPASSWD: /usr/local/bin/loq-power tdp *, /usr/local/bin/loq-power battery *, /usr/local/bin/loq-power cpu *, /usr/local/bin/loq-power gpu powerd *, /usr/local/bin/loq-power ec *
+# Allow $USER_NAME passwordless 1-click TDP, fan, battery, CPU & powerd switching via loq-power (Noctalia / CLI)
+$USER_NAME ALL=(root) NOPASSWD: /usr/local/bin/loq-power tdp *, /usr/local/bin/loq-power fan *, /usr/local/bin/loq-power battery *, /usr/local/bin/loq-power cpu *, /usr/local/bin/loq-power gpu powerd *, /usr/local/bin/loq-power ec *
 EOF
     chmod 440 "$sudoers_tmp"
     if visudo -cf "$sudoers_tmp" >/dev/null; then
@@ -134,6 +134,8 @@ install_kernel() {
         /etc/modprobe.d/nvidia-power.conf
     install -Dm644 "$REPO_DIR/system/etc/modprobe.d/loq-blacklist.conf" \
         /etc/modprobe.d/loq-blacklist.conf
+    install -Dm644 "$REPO_DIR/system/etc/modprobe.d/lenovo-wmi-fans.conf" \
+        /etc/modprobe.d/lenovo-wmi-fans.conf
     install -Dm644 "$REPO_DIR/system/etc/udev/rules.d/99-gpu-symlinks.rules" \
         /etc/udev/rules.d/99-gpu-symlinks.rules
     udevadm control --reload-rules

@@ -24,6 +24,7 @@ local NO_TURBO = "/sys/devices/system/cpu/intel_pstate/no_turbo"
 
 local isOpen = false
 local coretempPath = nil
+local fanHwmonDir = nil
 local igpuDir = nil
 local ecProfilePath = nil
 local gpuPollInFlight = false
@@ -35,6 +36,12 @@ local statusNote = nil
 local openTicks = 0
 local openSession = 0
 local nativeTicksWorking = false
+local cmdSeq = 0
+local optMode = nil
+local optTdp = nil
+local optUi = nil
+local optBat = nil
+local optFan = nil
 
 local prevCpuTotal = nil
 local prevCpuIdle = nil
@@ -126,6 +133,45 @@ local function readCpuTempC()
         return nil
     end
     return math.floor(milli / 1000.0 + 0.5)
+end
+
+local function findFanHwmonDir()
+    if fanHwmonDir and fanHwmonDir ~= "" and readSys(fanHwmonDir .. "/name") == "lenovo_wmi_other" then
+        return fanHwmonDir
+    end
+    for i = 0, 14 do
+        local base = "/sys/class/hwmon/hwmon" .. tostring(i)
+        if readSys(base .. "/name") == "lenovo_wmi_other" then
+            fanHwmonDir = base
+            return fanHwmonDir
+        end
+    end
+    fanHwmonDir = ""
+    return ""
+end
+
+local function readFanInfo(ec)
+    local dir = findFanHwmonDir()
+    if dir == "" then
+        return nil
+    end
+    local f1 = readNum(dir .. "/fan1_input")
+    local f2 = readNum(dir .. "/fan2_input")
+    local t1 = readNum(dir .. "/fan1_target")
+    local t2 = readNum(dir .. "/fan2_target")
+    local writable = (t1 ~= nil) or (t2 ~= nil)
+    local manualTarget = nil
+    if writable and ec == "custom" and t1 and t1 > 0 and (not t2 or t2 > 0) then
+        manualTarget = (t2 and t2 ~= t1) and -1 or t1
+    end
+    return {
+        f1 = f1,
+        f2 = f2,
+        t1 = t1,
+        t2 = t2,
+        writable = writable,
+        manualTarget = manualTarget,
+    }
 end
 
 local function findIgpuDir()
@@ -340,15 +386,73 @@ local function pollNvidiaIfActiveOnAc(force)
     )
 end
 
-local function runCmd(cmd, note)
+local function clearOptimistic(scope)
+    if not scope or scope == "all" or scope == "mode" then
+        optMode = nil
+        optTdp = nil
+    end
+    if not scope or scope == "all" or scope == "tdp" then
+        optTdp = nil
+    end
+    if not scope or scope == "all" or scope == "ui" then
+        optUi = nil
+    end
+    if not scope or scope == "all" or scope == "bat" then
+        optBat = nil
+    end
+    if not scope or scope == "all" or scope == "fan" then
+        optFan = nil
+    end
+end
+
+local function setOptimistic(patch, ttlMs)
+    if not patch then
+        return
+    end
+    local nowMs = readUptimeMs() or 0
+    local untilMs = nowMs + (ttlMs or 4000)
+    if patch.mode ~= nil then
+        optMode = { value = patch.mode, untilMs = untilMs }
+    end
+    if patch.clearTdp then
+        optTdp = { value = nil, untilMs = untilMs }
+    elseif patch.tdp ~= nil then
+        optTdp = { value = patch.tdp, untilMs = untilMs }
+    end
+    if patch.ui ~= nil then
+        optUi = { value = patch.ui, untilMs = untilMs }
+    end
+    if patch.batEco ~= nil then
+        optBat = { value = patch.batEco, untilMs = untilMs }
+    end
+    if patch.clearFan then
+        optFan = { value = nil, untilMs = untilMs }
+    elseif patch.fan ~= nil then
+        optFan = { value = patch.fan, untilMs = untilMs }
+    end
+end
+
+local function runCmd(cmd, note, optPatch, keepUntilRefresh, scope)
+    cmdSeq = cmdSeq + 1
+    local mySeq = cmdSeq
+    if optPatch then
+        setOptimistic(optPatch, keepUntilRefresh and 4500 or 2500)
+    end
     statusNote = note
     render()
     noctalia.runAsync(cmd, function(res)
+        if mySeq ~= cmdSeq then
+            return
+        end
         if res and res.exitCode ~= 0 then
+            clearOptimistic(scope or "all")
             local err = trim(res.stderr or res.stdout or "")
             statusNote = "Ошибка: " .. (err ~= "" and err or ("exit " .. tostring(res.exitCode)))
         else
             statusNote = nil
+            if not keepUntilRefresh then
+                clearOptimistic(scope)
+            end
         end
         if isOpen then
             render()
@@ -389,6 +493,23 @@ render = function()
     local tdp = (ec == "custom") and (jsonString(stateRaw, "tdp") or "custom") or nil
     local fnqTdp = jsonString(cfgRaw, "fnq_custom_tdp") or "game-cool"
 
+    -- Apply active optimistic overrides (instant 0ms highlight while async backend syncs)
+    local nowMs = readUptimeMs() or 0
+    if optMode then
+        if nowMs < optMode.untilMs then
+            mode = optMode.value
+        else
+            optMode = nil
+        end
+    end
+    if optTdp then
+        if nowMs < optTdp.untilMs then
+            tdp = optTdp.value
+        else
+            optTdp = nil
+        end
+    end
+
     -- CPU & RAPL
     local cpuTemp = readCpuTempC()
     local turboOn = readSys(NO_TURBO) == "0"
@@ -404,13 +525,15 @@ render = function()
         local wmiCl = readSys(WMI_DIR .. "/ppt_cpu_cl/current_value")
         local wmiGpu = readSys(WMI_DIR .. "/gpu_nv_ctgp/current_value")
         local wmiPpab = readSys(WMI_DIR .. "/gpu_nv_ppab/current_value")
+        local gpuWmi = wmiPpab ~= ""
+                and string.format("%s+%sW", wmiGpu ~= "" and wmiGpu or "?", wmiPpab)
+            or string.format("%sW", wmiGpu ~= "" and wmiGpu or "?")
         wmiLine = string.format(
-            "WMI (active): CPU %s/%sW (CL %sW)  ·  GPU %s+%sW",
+            "WMI (active): CPU %s/%sW (CL %sW)  ·  GPU %s",
             wmiPl1 ~= "" and wmiPl1 or "?",
             wmiPl2 ~= "" and wmiPl2 or "?",
             wmiCl ~= "" and wmiCl or "?",
-            wmiGpu ~= "" and wmiGpu or "?",
-            wmiPpab ~= "" and wmiPpab or "?"
+            gpuWmi
         )
     else
         wmiLine = string.format("WMI: стоковые лимиты EC (%s)", ec ~= "" and ec or "N/A")
@@ -473,7 +596,8 @@ render = function()
         gpuLine = string.format("RTX 5060: %s (активна, опрос...)", dgpuState ~= "" and dgpuState or "D0")
     end
 
-    -- RAM & Battery
+    -- RAM, Fans & Battery
+    local fanInfo = readFanInfo(ec)
     local mem = readMemInfo()
     local cap = readNum(BAT_DIR .. "/capacity")
     local batStatus = readSys(BAT_DIR .. "/status")
@@ -481,6 +605,30 @@ render = function()
     local chargeTypes = readSys(BAT_DIR .. "/charge_types")
     local isConservation = chargeTypes:find("%[Long_Life%]") ~= nil
     local uiOv = readUiOverride()
+
+    if optUi then
+        if nowMs < optUi.untilMs then
+            uiOv = optUi.value
+        else
+            optUi = nil
+        end
+    end
+    if optBat then
+        if nowMs < optBat.untilMs then
+            isConservation = optBat.value
+        else
+            optBat = nil
+        end
+    end
+    if optFan then
+        if nowMs < optFan.untilMs then
+            if fanInfo then
+                fanInfo.manualTarget = optFan.value
+            end
+        else
+            optFan = nil
+        end
+    end
 
     local batLine = string.format(
         "%s · %s%s",
@@ -515,6 +663,28 @@ render = function()
     }
     if vramBar then
         table.insert(telemetryChildren, vramBar)
+    end
+    if fanInfo then
+        local f1Str = fanInfo.f1 and tostring(math.floor(fanInfo.f1 + 0.5)) or "?"
+        local f2Str = fanInfo.f2 and tostring(math.floor(fanInfo.f2 + 0.5)) or "?"
+        local modeStr
+        if not fanInfo.writable then
+            modeStr = "read-only"
+        elseif fanInfo.manualTarget == -1 then
+            modeStr = string.format("target %d/%d", fanInfo.t1 or 0, fanInfo.t2 or 0)
+        elseif fanInfo.manualTarget then
+            modeStr = string.format("target %d", fanInfo.manualTarget)
+        else
+            modeStr = "auto"
+        end
+        table.insert(
+            telemetryChildren,
+            ui.label({
+                text = string.format("Кулеры: %s / %s RPM · %s", f1Str, f2Str, modeStr),
+                fontSize = 12,
+                color = fanInfo.manualTarget and "primary" or "on_surface_variant",
+            })
+        )
     end
     if mem then
         table.insert(
@@ -658,6 +828,36 @@ render = function()
         }),
     }
 
+    if fanInfo and fanInfo.writable then
+        local ft = fanInfo.manualTarget
+        table.insert(
+            rootChildren,
+            ui.row({ gap = 6, align = "center" }, {
+                ui.label({ text = "Кулеры:", fontSize = 12, color = "on_surface_variant" }),
+                ui.button({
+                    text = "Auto",
+                    variant = (not ft) and "primary" or "secondary",
+                    onClick = "onFanAuto",
+                }),
+                ui.button({
+                    text = "2500",
+                    variant = (ft == 2500) and "primary" or "secondary",
+                    onClick = "onFan2500",
+                }),
+                ui.button({
+                    text = "3500",
+                    variant = (ft == 3500) and "primary" or "secondary",
+                    onClick = "onFan3500",
+                }),
+                ui.button({
+                    text = "4500",
+                    variant = (ft == 4500) and "primary" or "secondary",
+                    onClick = "onFan4500",
+                }),
+            })
+        )
+    end
+
     if statusNote then
         table.insert(rootChildren, ui.label({ text = statusNote, fontSize = 11, color = "tertiary" }))
     end
@@ -727,57 +927,88 @@ function update()
     refreshTelemetryTick()
 end
 
-function onIpc(event, _payload)
-    if event == "refresh" and isOpen then
-        pollNvidiaIfActiveOnAc(false)
-        render()
+function onIpc(event, payload)
+    if event == "set" and payload then
+        local key = trim(tostring(payload))
+        if key == "low" or key == "balanced" or key == "performance" then
+            setOptimistic({ mode = key, clearTdp = true, clearFan = true }, 4500)
+        elseif key == "game-cool" or key == "max" or key == "cpu-max" or key == "custom" then
+            setOptimistic({ mode = "performance", tdp = key }, 4500)
+        end
+        if isOpen then
+            render()
+        end
+    elseif event == "refresh" then
+        clearOptimistic("mode")
+        clearOptimistic("fan")
+        statusNote = nil
+        if isOpen then
+            pollNvidiaIfActiveOnAc(false)
+            render()
+        end
     end
 end
 
 function onModeLow()
-    runCmd("loq-power mode low", "Переключаю на Low...")
+    runCmd("loq-power mode low", "Переключаю на Low...", { mode = "low", clearTdp = true, clearFan = true }, true, "mode")
 end
 
 function onModeBalanced()
-    runCmd("loq-power mode balanced", "Переключаю на Balanced...")
+    runCmd("loq-power mode balanced", "Переключаю на Balanced...", { mode = "balanced", clearTdp = true, clearFan = true }, true, "mode")
 end
 
 function onModePerf()
-    runCmd("loq-power mode performance", "Переключаю на Performance...")
+    runCmd("loq-power mode performance", "Переключаю на Performance...", { mode = "performance", clearTdp = true, clearFan = true }, true, "mode")
 end
 
 function onTdpGameCool()
-    runCmd("loq-power tdp apply game-cool", "Применяю game-cool...")
+    runCmd("loq-power tdp apply game-cool", "Применяю game-cool...", { mode = "performance", tdp = "game-cool" }, false, "mode")
 end
 
 function onTdpMax()
-    runCmd("loq-power tdp apply max", "Применяю max...")
+    runCmd("loq-power tdp apply max", "Применяю max...", { mode = "performance", tdp = "max" }, false, "mode")
 end
 
 function onTdpCpuMax()
-    runCmd("loq-power tdp apply cpu-max", "Применяю cpu-max...")
+    runCmd("loq-power tdp apply cpu-max", "Применяю cpu-max...", { mode = "performance", tdp = "cpu-max" }, false, "mode")
 end
 
 function onTdpStock()
-    runCmd("loq-power tdp stock", "Сбрасываю на stock...")
+    runCmd("loq-power tdp stock", "Сбрасываю на stock...", { clearTdp = true, clearFan = true }, false, "tdp")
 end
 
 function onUiAuto()
-    runCmd("loq-power ui auto", "Экран: auto...")
+    runCmd("loq-power ui auto", "Экран: auto...", { ui = "auto" }, false, "ui")
 end
 
 function onUiLow()
-    runCmd("loq-power ui low", "Экран: 60Hz...")
+    runCmd("loq-power ui low", "Экран: 60Hz...", { ui = "low" }, false, "ui")
 end
 
 function onUiFull()
-    runCmd("loq-power ui full", "Экран: 144Hz...")
+    runCmd("loq-power ui full", "Экран: 144Hz...", { ui = "full" }, false, "ui")
 end
 
 function onBatEco()
-    runCmd("loq-power battery conservation", "Заряд: ~80% Eco...")
+    runCmd("loq-power battery conservation", "Заряд: ~80% Eco...", { batEco = true }, false, "bat")
 end
 
 function onBatFull()
-    runCmd("loq-power battery full", "Заряд: 100% Full...")
+    runCmd("loq-power battery full", "Заряд: 100% Full...", { batEco = false }, false, "bat")
+end
+
+function onFanAuto()
+    runCmd("loq-power fan auto", "Кулеры: Auto (EC)...", { clearFan = true }, false, "fan")
+end
+
+function onFan2500()
+    runCmd("loq-power fan 2500", "Кулеры: 2500 RPM...", { fan = 2500 }, false, "fan")
+end
+
+function onFan3500()
+    runCmd("loq-power fan 3500", "Кулеры: 3500 RPM...", { fan = 3500 }, false, "fan")
+end
+
+function onFan4500()
+    runCmd("loq-power fan 4500", "Кулеры: 4500 RPM...", { fan = 4500 }, false, "fan")
 end

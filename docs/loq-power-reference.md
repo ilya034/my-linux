@@ -35,6 +35,7 @@
   * `FBC` сжимает статический экран (`Compressing: yes`); `DC3→DC5` работает при `DPMS off` (PSR матрицей аппаратно не поддерживается);
   * `edp_vswing=1` — пониженный размах напряжения eDP (200 mV вместо 400 mV).
 * **`/etc/modprobe.d/loq-blacklist.conf`:** `blacklist xe` (не грузится впустую 4.7 МБ рядом с `i915`). `ahci` намеренно **не** в блэклисте — он переводит пустой SATA `00:17.0` в `D3hot suspended`.
+* **`/etc/modprobe.d/lenovo-wmi-fans.conf`:** `options lenovo_wmi_other expose_all_fans=1 relax_fan_constraint=1` — открывает нативный `hwmon` кулеров (`fan1_input`/`fan2_input`, `fan1_target`/`fan2_target`, шаг 100 RPM) на BIOS `R3CN44WW` без сторонних EC-модулей. *(Особенность EC Lenovo: запись `0` в любой `fanX_target` переводит в авто сразу оба кулера; `loq-power fan` синхронно сбрасывает оба канала.)*
 
 ### Планировщик, swap и системные демоны
 * **`/etc/scx_loader.toml` (`scx_loader.service`):** `scx_lavd --autopower` — складывает лёгкую нагрузку на E-ядра и следует за профилем питания.
