@@ -31,6 +31,7 @@ import json
 import os
 import re
 import select
+import shlex
 import shutil
 import signal
 import struct
@@ -64,7 +65,7 @@ EC_ECHO_FILE = STATE_DIR / "ec.echo"
 CONFIG_DIR = Path("/var/lib/loq-power")
 CONFIG_FILE = CONFIG_DIR / "config.json"
 DEFAULT_FNQ_TDP = "game-cool"
-EC_DEBOUNCE_S = 0.30
+EC_DEBOUNCE_S = 0.15
 
 OSD_ICONS = {
     "low": "leaf",
@@ -402,8 +403,8 @@ def set_last_tdp_preset(name: str) -> None:
     save_config(cfg)
 
 
-def mark_ec_echo(expected_ec: str, seconds: float = 3.0, replace: bool = False) -> None:
-    """Ignore only specific EC profile echo(es) triggered by TLP/loq-power, never real user Fn+Q taps."""
+def mark_ec_echo(expected_ec: str, seconds: float = 2.0, replace: bool = True) -> None:
+    """Ignore only the specific EC profile echo triggered by TLP/loq-power, never real user Fn+Q taps."""
     now = time.monotonic()
     profiles: dict[str, float] = {}
     if not replace:
@@ -431,20 +432,45 @@ def mark_ec_echo(expected_ec: str, seconds: float = 3.0, replace: bool = False) 
         pass
 
 
-def is_ec_echo(ec_prof: str) -> bool:
+def _read_ec_echo_map() -> dict[str, float]:
     now = time.monotonic()
+    profiles: dict[str, float] = {}
     try:
         data = json.loads(EC_ECHO_FILE.read_text())
         if isinstance(data, dict):
             raw_map = data.get("profiles")
             if isinstance(raw_map, dict):
-                until = raw_map.get(ec_prof)
-                return isinstance(until, (int, float)) and now < float(until)
-            if now < float(data.get("until", 0.0)):
-                return data.get("profile") == ec_prof
+                for k, v in raw_map.items():
+                    if isinstance(k, str) and isinstance(v, (int, float)) and float(v) > now:
+                        profiles[k] = float(v)
+            elif isinstance(data.get("profile"), str) and float(data.get("until", 0.0)) > now:
+                profiles[data["profile"]] = float(data["until"])
     except (OSError, ValueError, json.JSONDecodeError):
         pass
-    return False
+    return profiles
+
+
+def is_ec_echo(ec_prof: str) -> bool:
+    return ec_prof in _read_ec_echo_map()
+
+
+def consume_ec_echo(ec_prof: str) -> bool:
+    """One-shot consume of an expected EC echo so a quick user Fn+Q back to the same profile is never dropped."""
+    profiles = _read_ec_echo_map()
+    if ec_prof not in profiles:
+        return False
+    profiles.pop(ec_prof, None)
+    try:
+        if not profiles:
+            EC_ECHO_FILE.unlink(missing_ok=True)
+        else:
+            tmp = STATE_DIR / f"ec.echo.{os.getpid()}.tmp"
+            tmp.write_text(json.dumps({"profiles": profiles}) + "\n")
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, EC_ECHO_FILE)
+    except OSError:
+        pass
+    return True
 
 
 def mark_watch_suppress(
@@ -601,6 +627,25 @@ def push_noctalia_mode(target: str) -> None:
     if not shutil.which("noctalia"):
         return
     _run_in_user_sessions(["noctalia", "msg", "plugin", "local/loq-power:status", "all", "set", target], timeout_s=1.0)
+
+
+def push_noctalia_mode_and_osd(
+    target: str,
+    kind: str,
+    label: str,
+    fallback_body: str = "",
+    fallback_icon: str = "preferences-system-power",
+) -> None:
+    """Push optimistic bar badge + center OSD in a single user-session IPC call (halves PAM/runuser latency)."""
+    if shutil.which("noctalia"):
+        glyph = OSD_ICONS.get(kind, "bolt")
+        cmd_str = (
+            f"noctalia msg plugin local/loq-power:status all set {shlex.quote(target)} >/dev/null 2>&1; "
+            f"noctalia msg osd-show {shlex.quote(glyph)} {shlex.quote(label)}"
+        )
+        if _run_in_user_sessions(["sh", "-c", cmd_str], timeout_s=1.2):
+            return
+    show_power_osd(kind, label, fallback_body, fallback_icon)
 
 
 def push_noctalia_refresh() -> None:
@@ -1268,7 +1313,7 @@ def set_tlp_profile(profile: str, wait_settle: bool = True, quiet: bool = False)
         return False
     expected_mode = TLP_TO_MODE.get(profile)
     if expected_mode:
-        mark_ec_echo(MODE_TO_EC[expected_mode], 3.0)
+        mark_ec_echo(MODE_TO_EC[expected_mode], 2.0, replace=True)
     if shutil.which("tlpctl"):
         res = run_cmd(["tlpctl", "set", profile], timeout=10.0)
         if res.returncode == 0:
@@ -1350,7 +1395,7 @@ def set_ec_profile(profile_name: str, quiet: bool = False) -> None:
     choices = read_text(pdir / "choices").split()
     if profile_name not in choices:
         sys.exit(f"Error: EC profile '{profile_name}' not in available choices: {', '.join(choices)}")
-    mark_ec_echo(profile_name, 3.0)
+    mark_ec_echo(profile_name, 2.0, replace=True)
     write_text(pdir / "profile", profile_name)
     if not quiet:
         print(f"[OK] Lenovo EC profile ({read_text(pdir / 'name')}) -> {profile_name}")
@@ -1407,7 +1452,7 @@ def sync_for_mode(
     """Apply complete hardware stack matching a top-level mode (`low`, `balanced`, `performance`)."""
     mode = normalize_mode(mode)
     with sync_lock():
-        mark_ec_echo(MODE_TO_EC[mode], 4.0)
+        mark_ec_echo(MODE_TO_EC[mode], 2.5, replace=True)
         # Let async `tlp` finish writing platform_profile / pcie_aspm before we enforce ASPM & RAPL
         wait_for_tlp_settle(timeout_s=2.0)
 
@@ -1428,8 +1473,8 @@ def sync_for_mode(
             sleep_unmounted_s70_ps4(quiet=quiet)
         set_nvidia_powerd(want_powerd, quiet=quiet)
 
-        # Refresh echo window after potentially slow sync/S70 reset
-        mark_ec_echo(MODE_TO_EC[mode], 2.0)
+        # Refresh short echo window after potentially slow sync/S70 reset
+        mark_ec_echo(MODE_TO_EC[mode], 1.5, replace=True)
 
         if clear_tdp:
             update_state(mode=mode, tdp=None, tdp_desc=None, rapl_override=None)
@@ -1486,9 +1531,10 @@ def cmd_mode(target: str | None = None, notify: bool = True) -> None:
         return
 
     title, desc, icon = MODE_META[nxt_mode]
-    push_noctalia_mode(nxt_mode)
     if notify:
-        show_power_osd(nxt_mode, title, desc, icon)
+        push_noctalia_mode_and_osd(nxt_mode, nxt_mode, title, desc, icon)
+    else:
+        push_noctalia_mode(nxt_mode)
 
     res = run_cmd(["tlpctl", "set", tlp_target], timeout=10.0)
     if res.returncode != 0:
@@ -1521,10 +1567,11 @@ def cmd_tdp_apply(
     with sync_lock():
         if not from_fnq:
             set_last_tdp_preset(preset_name)
-        push_noctalia_mode(preset_name)
         if notify:
             osd_label = f"Custom · {preset_name}" if on_ac else f"Custom · {preset_name} (BAT)"
-            show_power_osd(preset_name, osd_label, cfg["desc"], "power-profile-performance-symbolic")
+            push_noctalia_mode_and_osd(preset_name, preset_name, osd_label, cfg["desc"], "power-profile-performance-symbolic")
+        else:
+            push_noctalia_mode(preset_name)
 
         if read_tlp_profile() != tlp_target:
             mark_watch_suppress(4.0, expected_ec="custom", tlp_profile=tlp_target)
@@ -1712,6 +1759,8 @@ def cmd_watch() -> None:
     # Debounced Fn+Q EC state machine (collapses rapid Fn+Q+Q+Q taps into 1 final switch)
     ec_pending_profile: str | None = None
     ec_ready_at = 0.0
+    last_synced_tlp: str | None = None
+    last_synced_at = 0.0
 
     def read_live_ec() -> str:
         if ec_fd is None:
@@ -1721,6 +1770,22 @@ def cmd_watch() -> None:
             return os.read(ec_fd, 64).decode("utf-8", errors="ignore").strip()
         except OSError:
             return ""
+
+    def is_harmless_ec_echo(ec_prof: str) -> bool:
+        """True only if ec_prof is an expected self-echo AND already matches OS/TLP state."""
+        if not is_ec_echo(ec_prof):
+            return False
+        if ec_prof == "custom":
+            if bool(load_state().get("tdp")):
+                consume_ec_echo(ec_prof)
+                return True
+            return False
+        mapped = EC_TO_MODE.get(ec_prof)
+        cur_tlp = read_tlp_profile()
+        if mapped and cur_tlp == MODE_TO_TLP[mapped] and not load_state().get("tdp"):
+            consume_ec_echo(ec_prof)
+            return True
+        return False
 
     # Deferred S70 auto-sleep state machine (0 wakeups/s when s70_pending_sleep is False)
     s70_pending_sleep = bool(find_s70_nvme_ctrls()) and is_udisks2_active()
@@ -1770,37 +1835,53 @@ def cmd_watch() -> None:
 
                 if fd == dbus_fd:
                     lines, dbus_buf, eof = drain_lines(dbus_fd, dbus_buf)
+                    # Coalesce multiple ActiveProfile signals in one read burst to the final value
+                    latest_tlp_prof: str | None = None
                     for line in lines:
                         m = profile_re.search(line)
                         if m:
-                            tlp_prof = m.group(1)
-                            mode = TLP_TO_MODE.get(tlp_prof, "balanced")
-                            if is_watch_suppressed(tlp_prof):
-                                print(f"[loq-power] D-Bus ActiveProfile={tlp_prof} (suppressed: TDP apply in progress)", flush=True)
-                                continue
+                            latest_tlp_prof = m.group(1)
+                    if latest_tlp_prof is not None:
+                        tlp_prof = latest_tlp_prof
+                        mode = TLP_TO_MODE.get(tlp_prof, "balanced")
+                        if is_watch_suppressed(tlp_prof):
+                            print(f"[loq-power] D-Bus ActiveProfile={tlp_prof} (suppressed: TDP apply in progress)", flush=True)
+                        else:
                             expected_ecs = {MODE_TO_EC[mode]}
                             if mode == "performance" and not is_on_ac():
                                 # Lenovo EC firmware keeps balanced LED on battery even when OS requests performance
                                 expected_ecs.add("balanced")
+                            live_ec_now = read_live_ec()
+                            # Skip duplicate tlp-pd PropertiesChanged signal emitted back-to-back for the same switch
+                            if (
+                                tlp_prof == last_synced_tlp
+                                and (time.monotonic() - last_synced_at) < 1.5
+                                and not load_state().get("tdp")
+                                and (not live_ec_now or live_ec_now in expected_ecs)
+                                and ec_pending_profile is None
+                            ):
+                                pass
                             # If user already tapped Fn+Q to a newer profile while previous tlpctl ran, skip stale sync
-                            if ec_pending_profile is not None and ec_pending_profile not in expected_ecs:
+                            elif ec_pending_profile is not None and ec_pending_profile not in expected_ecs:
                                 print(f"[loq-power] D-Bus ActiveProfile={tlp_prof} superseded by newer Fn+Q ({ec_pending_profile}), skipping stale sync.", flush=True)
-                                continue
-                            print(f"[loq-power] D-Bus ActiveProfile -> {tlp_prof} (mode={mode}), syncing hardware...", flush=True)
-                            # Cancel any pending POLLPRI echo that raced ahead of this D-Bus signal
-                            if ec_pending_profile in expected_ecs:
-                                ec_pending_profile = None
-                            sync_for_mode(mode, quiet=False, clear_tdp=True, sleep_s70=False)
-                            live_ec = read_live_ec()
-                            if live_ec:
-                                # If user pressed Fn+Q mid-sync, arm debounce instead of dropping it
-                                if live_ec not in expected_ecs and live_ec != last_ec_prof:
-                                    ec_pending_profile = live_ec
-                                    ec_ready_at = time.monotonic() + EC_DEBOUNCE_S
-                                last_ec_prof = live_ec
-                            if is_udisks2_active():
-                                arm_s70_sleep("udisks2 still active after mode sync")
-                            sys.stdout.flush()
+                            else:
+                                print(f"[loq-power] D-Bus ActiveProfile -> {tlp_prof} (mode={mode}), syncing hardware...", flush=True)
+                                # Cancel any pending POLLPRI echo that raced ahead of this D-Bus signal
+                                if ec_pending_profile in expected_ecs:
+                                    ec_pending_profile = None
+                                sync_for_mode(mode, quiet=False, clear_tdp=True, sleep_s70=False)
+                                last_synced_tlp = tlp_prof
+                                last_synced_at = time.monotonic()
+                                live_ec = read_live_ec()
+                                if live_ec:
+                                    # If user pressed Fn+Q mid-sync (EC disagrees with synced mode), arm debounce
+                                    if live_ec not in expected_ecs:
+                                        ec_pending_profile = live_ec
+                                        ec_ready_at = time.monotonic() + EC_DEBOUNCE_S
+                                    last_ec_prof = live_ec
+                                if is_udisks2_active():
+                                    arm_s70_sleep("udisks2 still active after mode sync")
+                                sys.stdout.flush()
                     if eof:
                         stop = True
                         break
@@ -1810,9 +1891,9 @@ def cmd_watch() -> None:
                     if not new_ec or new_ec == last_ec_prof:
                         continue
                     last_ec_prof = new_ec
-                    if is_ec_echo(new_ec):
+                    if is_harmless_ec_echo(new_ec):
                         continue
-                    # Debounce rapid Fn+Q+Q+Q taps: reset 300ms timer without doing heavy work yet
+                    # Debounce rapid Fn+Q+Q+Q taps: reset 150ms timer without doing heavy work yet
                     ec_pending_profile = new_ec
                     ec_ready_at = time.monotonic() + EC_DEBOUNCE_S
 
@@ -1852,30 +1933,32 @@ def cmd_watch() -> None:
                             pass
                         udisks_fd = None
 
-            # Handle settled Fn+Q press (300ms after the last tap)
+            # Handle settled Fn+Q press (150ms after the last tap)
             if ec_pending_profile is not None and not stop:
                 now = time.monotonic()
                 if now >= ec_ready_at:
                     final_ec = read_live_ec() or ec_pending_profile
                     ec_pending_profile = None
                     last_ec_prof = final_ec
-                    if is_ec_echo(final_ec):
+                    if is_harmless_ec_echo(final_ec):
                         continue
                     if final_ec == "custom":
                         tdp_preset = get_last_tdp_preset()
                         print(f"[loq-power] Fn+Q / EC settled -> custom; applying last TDP preset '{tdp_preset}'...", flush=True)
                         cmd_tdp_apply(tdp_preset, notify=True, from_fnq=True, sleep_s70=False)
+                        last_synced_tlp = MODE_TO_TLP[str(TDP_PRESETS[tdp_preset]["base_mode"])]
+                        last_synced_at = time.monotonic()
                     elif final_ec in EC_TO_MODE:
                         mapped_mode = EC_TO_MODE[final_ec]
                         target_tlp = MODE_TO_TLP[mapped_mode]
                         cur_tlp = read_tlp_profile()
-                        had_custom_tdp = bool(load_state().get("tdp"))
+                        st = load_state()
+                        had_custom_tdp = bool(st.get("tdp"))
                         if cur_tlp != target_tlp:
                             print(f"[loq-power] Fn+Q / EC settled -> {final_ec}; syncing OS/TLP/Noctalia -> {mapped_mode} ({target_tlp})", flush=True)
                             clear_watch_suppress()
                             title, desc, icon = MODE_META[mapped_mode]
-                            push_noctalia_mode(mapped_mode)
-                            show_power_osd(mapped_mode, title, desc, icon)
+                            push_noctalia_mode_and_osd(mapped_mode, mapped_mode, title, desc, icon)
                             update_state(mode=mapped_mode, tdp=None, tdp_desc=None)
                             set_tlp_profile(target_tlp, wait_settle=False, quiet=False)
                         elif had_custom_tdp:
@@ -1883,9 +1966,14 @@ def cmd_watch() -> None:
                             print(f"[loq-power] Fn+Q / EC settled -> {final_ec} (exiting custom TDP -> stock {mapped_mode})", flush=True)
                             clear_watch_suppress()
                             title, desc, icon = MODE_META[mapped_mode]
-                            push_noctalia_mode(mapped_mode)
-                            show_power_osd(mapped_mode, title, desc, icon)
+                            push_noctalia_mode_and_osd(mapped_mode, mapped_mode, title, desc, icon)
                             sync_for_mode(mapped_mode, quiet=False, clear_tdp=True, sleep_s70=False)
+                            last_synced_tlp = target_tlp
+                            last_synced_at = time.monotonic()
+                        elif st.get("mode") != mapped_mode:
+                            # Repair stale state.json / Noctalia badge if TLP already matched EC
+                            update_state(mode=mapped_mode, tdp=None, tdp_desc=None)
+                            push_noctalia_refresh()
 
                     # Re-check live EC in case user tapped Fn+Q again while we were applying
                     after_ec = read_live_ec()

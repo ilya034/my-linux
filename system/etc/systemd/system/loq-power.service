@@ -1,6 +1,6 @@
 [Unit]
 Description=Unified Lenovo LOQ 15IRX10 power daemon (TLP/Noctalia D-Bus + Fn+Q EC + S70 UDisks2)
-After=tlp.service tlp-pd.service sys-kernel-debug.mount
+After=multi-user.target tlp.service tlp-pd.service sys-kernel-debug.mount
 Wants=tlp-pd.service
 
 [Service]

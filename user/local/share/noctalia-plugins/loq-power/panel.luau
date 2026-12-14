@@ -376,7 +376,16 @@ render = function()
     local stateRaw = noctalia.readFile(STATE_FILE) or ""
     local cfgRaw = noctalia.readFile(CONFIG_FILE) or ""
     local ec = readSys(findEcProfilePath())
-    local mode = jsonString(stateRaw, "mode") or EC_TO_MODE[ec] or (onAc and "balanced" or "low")
+    local stateMode = jsonString(stateRaw, "mode")
+    local ecMode = EC_TO_MODE[ec]
+    local mode
+    if ec == "custom" then
+        mode = stateMode or "performance"
+    elseif not onAc and stateMode == "performance" and ec == "balanced" then
+        mode = "performance"
+    else
+        mode = ecMode or stateMode or (onAc and "balanced" or "low")
+    end
     local tdp = (ec == "custom") and (jsonString(stateRaw, "tdp") or "custom") or nil
     local fnqTdp = jsonString(cfgRaw, "fnq_custom_tdp") or "game-cool"
 
