@@ -71,7 +71,7 @@
   * `MAX_LOST_WORK_SECS_ON_SAV=60`.
 
 ### Аппаратные фиксы C-states (автоматически поддерживаются `loq-power`)
-* **Realtek RTL8168H (`r8169`):** принудительное включение `l1_aspm`, `l1_1_aspm`, `l1_2_aspm`, `l1_1_pcipm`, `l1_2_pcipm` на старте, после переключений TLP, после выхода из сна и при смене Ethernet-линка (иначе контроллер блокирует `PC6/PC8`).
+* **Realtek RTL8168H (`r8169`):** принудительное включение `l1_aspm`, `l1_1_aspm`, `l1_2_aspm`, `l1_1_pcipm`, `l1_2_pcipm` и запрет `d3cold_allowed=0` на старте (udev), после переключений TLP, после выхода из сна и при смене Ethernet-линка (`L1/L1.2` + `D3hot` сохраняют `PC6/PC8`, а запрет `D3cold` предотвращает зависание PHY с `-110 ETIMEDOUT` / `NO-CARRIER` при пробуждении).
 * **Intel PMC `PMC0:XHCI` (`LTR_IGNORE`):** на батарее и в режиме `low` включается `LTR_IGNORE=1`, чтобы USB-контроллер не держал SoC вне `PC8`.
 * **Изоляция dGPU (вся сессия по умолчанию на Intel iGPU):**
   * `/etc/udev/rules.d/99-gpu-symlinks.rules` → `/dev/dri/intel-igpu`, `/dev/dri/nvidia-dgpu`.

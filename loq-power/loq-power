@@ -762,6 +762,15 @@ def find_r8168_devs() -> list[Path]:
 def apply_r8169_aspm(quiet: bool = False) -> None:
     devs = find_r8168_devs()
     for d in devs:
+        # Prevent RTL8168H (XID 541) from entering D3cold: waking from D3cold
+        # on LOQ 15IRX10 leaves the PHY wedged (-110 ETIMEDOUT, NO-CARRIER).
+        # D3hot + ASPM L1/L1.1/L1.2 still allows CPU PC6/PC8.
+        d3cold = d / "d3cold_allowed"
+        if d3cold.exists():
+            try:
+                write_text(d3cold, "0")
+            except OSError:
+                pass
         for attr in R8169_ASPM_ATTRS:
             f = d / "link" / attr
             if f.exists():
@@ -770,7 +779,7 @@ def apply_r8169_aspm(quiet: bool = False) -> None:
                 except OSError:
                     pass
     if not quiet and devs:
-        print(f"[OK] r8169 ASPM L1/L1.1/L1.2 enforced on {', '.join(d.name for d in devs)}")
+        print(f"[OK] r8169 ASPM L1/L1.1/L1.2 (d3cold=0) enforced on {', '.join(d.name for d in devs)}")
 
 
 def format_r8169_status() -> str:
@@ -781,10 +790,11 @@ def format_r8169_status() -> str:
     for d in devs:
         st = read_text(d / "power_state")
         rt = read_text(d / "power/runtime_status")
+        d3c = read_text(d / "d3cold_allowed")
         l1 = read_text(d / "link/l1_aspm")
         l11 = read_text(d / "link/l1_1_aspm")
         l12 = read_text(d / "link/l1_2_aspm")
-        parts.append(f"{d.name} state={st} rt={rt} L1={l1} L1.1={l11} L1.2={l12}")
+        parts.append(f"{d.name} state={st} rt={rt} d3cold={d3c} L1={l1} L1.1={l11} L1.2={l12}")
     return "; ".join(parts)
 
 
@@ -1557,23 +1567,28 @@ def format_fan_summary(ec_prof: str | None = None) -> str:
 
 
 def reset_fans_auto(quiet: bool = False) -> bool:
-    """Write 0 to ALL fanX_target files so both EC and hwmon cache stay synced in auto mode."""
+    """Write 0 only to non-zero fanX_target files so EC & hwmon stay synced without redundant WMI resets."""
     info = read_fan_status()
     if not info["available"] or not info["writable"]:
         return False
     hwmon_dir: Path = info["hwmon"]
-    ok = False
+    wrote = False
     for f in info["fans"]:
+        if f["target"] == 0:
+            continue
         tgt_path = hwmon_dir / f"fan{f['index']}_target"
         if tgt_path.exists():
             try:
                 write_text(tgt_path, "0")
-                ok = True
+                wrote = True
             except OSError:
                 pass
-    if ok and not quiet:
-        print("[OK] Lenovo fans -> auto (fan1_target=0, fan2_target=0)")
-    return ok
+    if not quiet:
+        if wrote:
+            print("[OK] Lenovo fans -> auto (fan1_target=0, fan2_target=0)")
+        else:
+            print("[OK] Lenovo fans already auto (fan1_target=0, fan2_target=0)")
+    return wrote
 
 
 def set_fans(rpm1: int, rpm2: int | None = None, quiet: bool = False) -> None:
@@ -1901,7 +1916,6 @@ def cmd_tdp_stock(notify: bool = True) -> None:
         push_noctalia_mode(cur_mode)
     with sync_lock():
         clear_watch_suppress()
-        reset_fans_auto(quiet=True)
         # Clear tdp/fan_target BEFORE switching EC away from custom so `watch` treats the EC change as a self-echo
         update_state(mode=cur_mode, tdp=None, tdp_desc=None, fan_target=None)
         mark_ec_echo(ec_target, 2.0, replace=True)

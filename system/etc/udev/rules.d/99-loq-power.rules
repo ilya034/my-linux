@@ -2,5 +2,7 @@
 # 1. On AC / USB-C PD <-> Battery switch, run coalesced loq-power hw sync 1s after TLP finishes
 #    (--no-s70-reset avoids redundant nvme reset on plug/unplug unless udisks2 is active)
 ACTION=="change", SUBSYSTEM=="power_supply", ATTR{type}!="Battery", RUN+="/usr/bin/systemd-run --no-block --quiet --unit=loq-power-hw-sync --timer-property=AccuracySec=100ms --on-active=1s /usr/local/bin/loq-power hw sync auto -q --no-s70-reset"
-# 2. Enforce ASPM L1/L1.2 when Realtek RTL8168H (r8169) appears
+# 2. Enforce ASPM L1/L1.2 and block D3cold when Realtek RTL8168H (r8169) appears
+#    (waking RTL8168H from D3cold wedges the PHY with -110 ETIMEDOUT / NO-CARRIER)
+ACTION=="add|change", SUBSYSTEM=="pci", ATTR{vendor}=="0x10ec", ATTR{device}=="0x8168", TEST=="d3cold_allowed", ATTR{d3cold_allowed}="0"
 ACTION=="add|change", SUBSYSTEM=="pci", ATTR{vendor}=="0x10ec", ATTR{device}=="0x8168", TEST=="link/l1_aspm", RUN+="/usr/local/bin/loq-power hw r8169 -q"
