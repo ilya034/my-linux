@@ -1,7 +1,28 @@
 #!/bin/sh
-# Re-apply unified loq-power hardware sync 2s after suspend/hibernate resume (after tlp resume & r8169 PHY init).
+# 1. pre-hibernate: drop clean page cache (dentries/inodes/pagecache) WITHOUT swapping
+#    anonymous pages (unlike image_size=0 which thrashes shrink_all_memory/zswap).
+# 2. post-resume: re-sync nvidia_wmi_ec_backlight to EC (S4/reboot resets EC panel to ~50%
+#    while kernel sysfs still holds the old value) and schedule loq-power hw sync.
 case "$1" in
+    pre)
+        if [ "$2" = "hibernate" ] || [ "${SYSTEMD_SLEEP_ACTION:-}" = "hibernate" ]; then
+            sync
+            echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true
+        fi
+        ;;
     post)
+        bl="/sys/class/backlight/nvidia_wmi_ec_backlight/brightness"
+        if [ -w "$bl" ]; then
+            cur="$(cat "$bl" 2>/dev/null || true)"
+            if [ -n "$cur" ]; then
+                if [ "$cur" -gt 1 ]; then
+                    echo "$((cur - 1))" > "$bl" 2>/dev/null || true
+                else
+                    echo "$((cur + 1))" > "$bl" 2>/dev/null || true
+                fi
+                echo "$cur" > "$bl" 2>/dev/null || true
+            fi
+        fi
         systemd-run --no-block --quiet \
             --unit=loq-power-resume-sync \
             --timer-property=AccuracySec=100ms \

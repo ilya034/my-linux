@@ -96,6 +96,9 @@ install_power() {
         /etc/systemd/system/loq-power.service
     install -Dm644 "$REPO_DIR/system/etc/udev/rules.d/99-loq-power.rules" \
         /etc/udev/rules.d/99-loq-power.rules
+    install -Dm644 "$REPO_DIR/system/etc/tmpfiles.d/99-loq-ahci-pm.conf" \
+        /etc/tmpfiles.d/99-loq-ahci-pm.conf
+    systemd-tmpfiles --create /etc/tmpfiles.d/99-loq-ahci-pm.conf
     install -Dm755 "$REPO_DIR/system/usr/lib/systemd/system-sleep/z99-loq-power" \
         /usr/lib/systemd/system-sleep/z99-loq-power
     install -Dm755 "$REPO_DIR/system/etc/NetworkManager/dispatcher.d/99-loq-power" \
@@ -201,6 +204,12 @@ install_system() {
         /etc/systemd/logind.conf.d/10-lid-power.conf
     install -Dm644 "$REPO_DIR/system/etc/systemd/sleep.conf.d/10-hibernate-delay.conf" \
         /etc/systemd/sleep.conf.d/10-hibernate-delay.conf
+    if [[ -f /etc/tmpfiles.d/99-loq-hibernate.conf ]]; then
+        rm -f /etc/tmpfiles.d/99-loq-hibernate.conf
+        if [[ -w /sys/power/image_size ]]; then
+            awk '/MemTotal/ {printf "%.0f\n", $2 * 1024 * 0.4}' /proc/meminfo > /sys/power/image_size
+        fi
+    fi
     install -Dm644 "$REPO_DIR/system/etc/intel-undervolt.conf" /etc/intel-undervolt.conf
     systemctl daemon-reload
 }
@@ -225,6 +234,8 @@ install_user() {
     install_user_file 644 "$REPO_DIR/user/config/uwsm/env-hyprland" "$USER_HOME/.config/uwsm/env-hyprland"
     install_user_file 644 "$REPO_DIR/user/config/noctalia/config.toml" \
         "$USER_HOME/.config/noctalia/config.toml"
+    install_user_file 644 "$REPO_DIR/user/config/wireplumber/wireplumber.conf.d/51-bluez-no-suspend.conf" \
+        "$USER_HOME/.config/wireplumber/wireplumber.conf.d/51-bluez-no-suspend.conf"
 
     local f rel
     while IFS= read -r -d '' f; do
