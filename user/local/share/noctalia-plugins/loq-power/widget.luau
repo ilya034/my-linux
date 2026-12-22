@@ -118,6 +118,25 @@ local EC_TO_MODE = {
     ["max-power"] = "performance",
 }
 
+local function resolveTdpStyle(key)
+    if not key or key == "" then
+        return nil
+    end
+    if TDP_UI[key] then
+        return TDP_UI[key]
+    end
+    local short = key
+    if #short > 6 then
+        short = short:sub(1, 6)
+    end
+    return {
+        glyph = "adjustments",
+        text = short,
+        label = "Custom · " .. key,
+        color = "tertiary",
+    }
+end
+
 function update()
     local onAc = isOnAc()
     setIntervalCached(onAc and TICK_AC_MS or TICK_BAT_MS)
@@ -139,7 +158,7 @@ function update()
     local tdp = (ec == "custom") and (jsonString(stateRaw, "tdp") or "custom") or nil
     local fnqTdp = jsonString(cfgRaw, "fnq_custom_tdp") or "game-cool"
 
-    local style = (tdp and TDP_UI[tdp]) or MODE_UI[mode] or MODE_UI["balanced"]
+    local style = resolveTdpStyle(tdp) or MODE_UI[mode] or MODE_UI["balanced"]
     currentDisplayedMode = mode
 
     local pl1Uw = tonumber(readSys(RAPL_PL1))
@@ -156,11 +175,15 @@ function update()
     if ec == "custom" then
         local wmiPl1 = readSys(WMI_DIR .. "/ppt_pl1_spl/current_value")
         local wmiPl2 = readSys(WMI_DIR .. "/ppt_pl2_sppt/current_value")
+        local wmiCpuT = readSys(WMI_DIR .. "/cpu_temp/current_value")
         local wmiGpu = readSys(WMI_DIR .. "/gpu_nv_ctgp/current_value")
         local wmiPpab = readSys(WMI_DIR .. "/gpu_nv_ppab/current_value")
+        local wmiGpuT = readSys(WMI_DIR .. "/gpu_temp/current_value")
         if wmiPl1 ~= "" and wmiGpu ~= "" then
+            local cpuT = wmiCpuT ~= "" and string.format(" (%s°C)", wmiCpuT) or ""
             local gpuWmi = wmiPpab ~= "" and string.format("%s+%sW", wmiGpu, wmiPpab) or (wmiGpu .. "W")
-            table.insert(lines, string.format("WMI: CPU %s/%sW | GPU %s", wmiPl1, wmiPl2, gpuWmi))
+            local gpuT = wmiGpuT ~= "" and string.format(" (%s°C)", wmiGpuT) or ""
+            table.insert(lines, string.format("WMI: CPU %s/%sW%s | GPU %s%s", wmiPl1, wmiPl2, cpuT, gpuWmi, gpuT))
         end
     end
     table.insert(lines, "ЛКМ — панель управления | ПКМ — следующий режим")
@@ -175,7 +198,7 @@ local NEXT_MODE = {
 }
 
 local function applyOptimisticStyle(key)
-    local style = TDP_UI[key] or MODE_UI[key]
+    local style = MODE_UI[key] or resolveTdpStyle(key)
     if not style then
         return
     end

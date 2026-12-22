@@ -1,11 +1,13 @@
 --!nonstrict
--- LOQ Power & Telemetry Interactive Popup Panel for Noctalia (v2.0)
--- Two-tab compact Quick-Settings design:
---   - "Управление": compact live status strip, 2x3 profile tiles (Stock EC + Custom TDP),
---                   precision 100 RPM fan slider + +/-100 debounced stepper + Auto,
+-- LOQ Power & Telemetry Interactive Popup Panel for Noctalia (v2.1)
+-- Three-tab Quick-Settings design:
+--   - "Управление": compact live status strip, Stock EC + dynamic Custom TDP preset tiles,
+--                   active WMI power & thermal limits strip, 100 RPM fan slider + Auto,
 --                   display refresh selector, and 80% Eco battery conservation toggle.
+--   - "Тюнинг":     real-time Lenovo WMI sliders (CPU PL1/PL2/CL/Temp, GPU cTGP/PPAB/Temp),
+--                   nvidia-powerd toggle, and custom preset creator/editor/deleter (+ Fn+Q bind).
 --   - "Монитор":    3 circular gauges (ui.ring), live dual-series history graph (ui.graph),
---                   and full RTD3-safe hardware telemetry table (RAPL, WMI, iGPU, RTX 5060, fans, RAM/Swap).
+--                   and full RTD3-safe hardware telemetry table (RAPL, WMI power & temps, iGPU, RTX 5060, fans, RAM/Swap).
 -- 0 background wakeups when closed; 100% RTD3-safe on battery (never wakes RTX 5060 or S70 NVMe).
 
 local STATE_FILE = "/run/loq-power/state.json"
@@ -31,7 +33,158 @@ local FAN_MIN_RPM = 1500
 local FAN_MAX_RPM = 6000
 local FAN_DEFAULT_STEP = 100
 local HIST_MAX_SAMPLES = 24
+local MAX_PRESET_SLOTS = 15
 local CARD_BORDER = "outline_variant/0.55"
+
+local WMI_SPECS = {
+    {
+        key = "pl1",
+        attr = "ppt_pl1_spl",
+        flag = "--pl1",
+        label = "PL1 (длительный)",
+        unit = "W",
+        group = "cpu",
+        minDef = 50,
+        maxDef = 85,
+        defVal = 55,
+        step = 1,
+        btnStep = 5,
+    },
+    {
+        key = "pl2",
+        attr = "ppt_pl2_sppt",
+        flag = "--pl2",
+        label = "PL2 (короткий)",
+        unit = "W",
+        group = "cpu",
+        minDef = 60,
+        maxDef = 157,
+        defVal = 125,
+        step = 1,
+        btnStep = 5,
+    },
+    {
+        key = "cl",
+        attr = "ppt_cpu_cl",
+        flag = "--cl",
+        label = "Cross-Load (с GPU)",
+        unit = "W",
+        group = "cpu",
+        minDef = 20,
+        maxDef = 70,
+        defVal = 50,
+        step = 1,
+        btnStep = 5,
+    },
+    {
+        key = "tau",
+        attr = "ppt_pl1_tau",
+        flag = "--tau",
+        label = "Буст PL2 (Tau)",
+        unit = "с",
+        group = "cpu",
+        minDef = 20,
+        maxDef = 160,
+        defVal = 56,
+        step = 1,
+        btnStep = 4,
+    },
+    {
+        key = "cpu_temp",
+        attr = "cpu_temp",
+        flag = "--cpu-temp",
+        label = "Макс. темп. CPU",
+        unit = "°C",
+        group = "cpu",
+        minDef = 85,
+        maxDef = 100,
+        defVal = 97,
+        step = 1,
+        btnStep = 1,
+    },
+    {
+        key = "gpu",
+        attr = "gpu_nv_ctgp",
+        flag = "--gpu",
+        label = "GPU cTGP (база)",
+        unit = "W",
+        group = "gpu",
+        minDef = 45,
+        maxDef = 100,
+        defVal = 55,
+        step = 1,
+        btnStep = 5,
+    },
+    {
+        key = "ppab",
+        attr = "gpu_nv_ppab",
+        flag = "--ppab",
+        label = "Dynamic Boost (PPAB)",
+        unit = "W",
+        group = "gpu",
+        minDef = 10,
+        maxDef = 15,
+        defVal = 15,
+        step = 1,
+        btnStep = 1,
+    },
+    {
+        key = "gpu_temp",
+        attr = "gpu_temp",
+        flag = "--gpu-temp",
+        label = "Макс. темп. GPU",
+        unit = "°C",
+        group = "gpu",
+        minDef = 75,
+        maxDef = 87,
+        defVal = 87,
+        step = 1,
+        btnStep = 1,
+    },
+}
+
+local WMI_SPEC_BY_KEY = {}
+for _, spec in ipairs(WMI_SPECS) do
+    WMI_SPEC_BY_KEY[spec.key] = spec
+end
+
+local BUILTIN_PRESETS_ORDER = { "game-cool", "max", "cpu-max" }
+local BUILTIN_PRESETS = {
+    ["game-cool"] = {
+        label = "Game-Cool",
+        glyph = "device-gamepad-2",
+        wmi = { pl1 = 55, pl2 = 85, cl = 45, tau = 56, cpu_temp = 97, gpu = 95, ppab = 15, gpu_temp = 87 },
+        powerd = true,
+    },
+    ["max"] = {
+        label = "Max",
+        glyph = "rocket",
+        wmi = { pl1 = 85, pl2 = 157, cl = 65, tau = 56, cpu_temp = 97, gpu = 100, ppab = 15, gpu_temp = 87 },
+        powerd = true,
+    },
+    ["cpu-max"] = {
+        label = "CPU-Max",
+        glyph = "cpu",
+        wmi = { pl1 = 85, pl2 = 145, cl = 70, tau = 56, cpu_temp = 97, gpu = 50, ppab = 10, gpu_temp = 87 },
+        powerd = false,
+    },
+}
+
+local RESERVED_PRESET_NAMES = {
+    stock = true,
+    custom = true,
+    low = true,
+    balanced = true,
+    performance = true,
+    auto = true,
+    default = true,
+    list = true,
+    apply = true,
+    set = true,
+    save = true,
+    delete = true,
+    rapl = true,
+}
 
 -- Runtime state
 local isOpen = false
@@ -39,6 +192,7 @@ local coretempPath = nil
 local fanHwmonDir = nil
 local igpuDir = nil
 local ecProfilePath = nil
+local wmiBoundsCache = nil
 
 local gpuPollInFlight = false
 local gpuStats = nil
@@ -54,10 +208,27 @@ local nativeTicksWorking = false
 local cmdSeq = 0
 
 -- UI state
-local activeTab = "main" -- "main" | "monitor"
+local activeTab = "main" -- "main" | "tune" | "monitor"
 local fanDraftRpm = nil
 local fanStepSeq = 0
 local lastFanInfo = nil
+local lastSnapshot = nil
+
+-- Live WMI tuner & preset editor state
+local wmiDrafts = {}
+local wmiStepSeq = {}
+local optWmi = {}
+local optPowerd = nil
+local presetNameDraft = ""
+local presetNameTouched = false
+local presetInputRev = 0
+local renderedPresets = {}
+
+-- Keyboard navigation state
+local kbActive = false
+local kbMainRow = 1
+local kbMainCol = 1
+local kbTuneIdx = 1
 
 -- Optimistic overrides (instant 0ms feedback while async backend syncs)
 local optMode = nil
@@ -83,7 +254,10 @@ local histCpuTemp = {}
 local histGpuTemp = {}
 local histCpuWatts = {}
 
--- Helpers
+-- ============================================================================
+-- Helpers & Lightweight Pure-Luau JSON Decoder
+-- ============================================================================
+
 local function trim(s)
     if not s then
         return ""
@@ -118,11 +292,181 @@ local function readNum(path)
     return tonumber(s)
 end
 
-local function jsonString(raw, key)
-    if not raw or raw == "" then
+local function parseJson(str)
+    if type(str) ~= "string" or str == "" then
         return nil
     end
-    return raw:match('"' .. key .. '"%s*:%s*"([^"]*)"')
+    local pos = 1
+    local len = #str
+
+    local function skipWs()
+        while pos <= len do
+            local b = string.byte(str, pos)
+            if b == 32 or b == 9 or b == 10 or b == 13 then
+                pos = pos + 1
+            else
+                break
+            end
+        end
+    end
+
+    local parseValue
+
+    local function parseString()
+        pos = pos + 1 -- skip opening "
+        local out = {}
+        while pos <= len do
+            local c = string.sub(str, pos, pos)
+            if c == '"' then
+                pos = pos + 1
+                return table.concat(out)
+            elseif c == "\\" then
+                pos = pos + 1
+                local esc = string.sub(str, pos, pos)
+                if esc == '"' or esc == "\\" or esc == "/" then
+                    table.insert(out, esc)
+                    pos = pos + 1
+                elseif esc == "n" then
+                    table.insert(out, "\n")
+                    pos = pos + 1
+                elseif esc == "r" then
+                    table.insert(out, "\r")
+                    pos = pos + 1
+                elseif esc == "t" then
+                    table.insert(out, "\t")
+                    pos = pos + 1
+                elseif esc == "b" then
+                    table.insert(out, "\b")
+                    pos = pos + 1
+                elseif esc == "f" then
+                    table.insert(out, "\f")
+                    pos = pos + 1
+                elseif esc == "u" then
+                    local hex = string.sub(str, pos + 1, pos + 4)
+                    local cp = tonumber(hex, 16)
+                    if cp and cp < 128 then
+                        table.insert(out, string.char(cp))
+                    elseif cp == 0x00B0 then
+                        table.insert(out, "°")
+                    else
+                        table.insert(out, "?")
+                    end
+                    pos = pos + 5
+                else
+                    pos = pos + 1
+                end
+            else
+                table.insert(out, c)
+                pos = pos + 1
+            end
+        end
+        return nil
+    end
+
+    local function parseNumber()
+        local numStr = str:match("^%-?%d+%.?%d*[eE]?[%+%-]?%d*", pos)
+        if not numStr or numStr == "" then
+            return nil
+        end
+        pos = pos + #numStr
+        return tonumber(numStr)
+    end
+
+    local function parseArray()
+        pos = pos + 1 -- skip [
+        local arr = {}
+        skipWs()
+        if string.sub(str, pos, pos) == "]" then
+            pos = pos + 1
+            return arr
+        end
+        while pos <= len do
+            skipWs()
+            local val = parseValue()
+            table.insert(arr, val)
+            skipWs()
+            local c = string.sub(str, pos, pos)
+            if c == "," then
+                pos = pos + 1
+            elseif c == "]" then
+                pos = pos + 1
+                return arr
+            else
+                return nil
+            end
+        end
+        return nil
+    end
+
+    local function parseObject()
+        pos = pos + 1 -- skip {
+        local obj = {}
+        skipWs()
+        if string.sub(str, pos, pos) == "}" then
+            pos = pos + 1
+            return obj
+        end
+        while pos <= len do
+            skipWs()
+            if string.sub(str, pos, pos) ~= '"' then
+                return nil
+            end
+            local k = parseString()
+            if k == nil then
+                return nil
+            end
+            skipWs()
+            if string.sub(str, pos, pos) ~= ":" then
+                return nil
+            end
+            pos = pos + 1
+            skipWs()
+            obj[k] = parseValue()
+            skipWs()
+            local c = string.sub(str, pos, pos)
+            if c == "," then
+                pos = pos + 1
+            elseif c == "}" then
+                pos = pos + 1
+                return obj
+            else
+                return nil
+            end
+        end
+        return nil
+    end
+
+    parseValue = function()
+        skipWs()
+        if pos > len then
+            return nil
+        end
+        local c = string.sub(str, pos, pos)
+        if c == "{" then
+            return parseObject()
+        elseif c == "[" then
+            return parseArray()
+        elseif c == '"' then
+            return parseString()
+        elseif c == "t" and string.sub(str, pos, pos + 3) == "true" then
+            pos = pos + 4
+            return true
+        elseif c == "f" and string.sub(str, pos, pos + 4) == "false" then
+            pos = pos + 5
+            return false
+        elseif c == "n" and string.sub(str, pos, pos + 3) == "null" then
+            pos = pos + 4
+            return nil
+        else
+            return parseNumber()
+        end
+    end
+
+    local ok, res = pcall(parseValue)
+    if ok then
+        return res
+    end
+    return nil
 end
 
 local function isUsbcOnline()
@@ -220,6 +564,204 @@ local function readFanInfo(ec)
         writable = writable,
         manualTarget = manualTarget,
     }
+end
+
+local function loadWmiBounds()
+    if wmiBoundsCache ~= nil then
+        return wmiBoundsCache
+    end
+    local bounds = {}
+    local anyExists = false
+    for _, spec in ipairs(WMI_SPECS) do
+        local base = WMI_DIR .. "/" .. spec.attr
+        local minV = readNum(base .. "/min_value")
+        local maxV = readNum(base .. "/max_value")
+        local defV = readNum(base .. "/default_value")
+        local curV = readNum(base .. "/current_value")
+        local exists = (curV ~= nil) or (minV ~= nil and maxV ~= nil)
+        if exists then
+            anyExists = true
+        end
+        bounds[spec.key] = {
+            exists = exists,
+            min = minV and math.floor(minV + 0.5) or spec.minDef,
+            max = maxV and math.floor(maxV + 0.5) or spec.maxDef,
+            def = defV and math.floor(defV + 0.5) or spec.defVal,
+        }
+    end
+    wmiBoundsCache = {
+        available = anyExists,
+        bounds = bounds,
+    }
+    return wmiBoundsCache
+end
+
+local function readWmiInfo(ec, nowMs)
+    local meta = loadWmiBounds()
+    local values = {}
+    for _, spec in ipairs(WMI_SPECS) do
+        local b = meta.bounds[spec.key]
+        local cur = readNum(WMI_DIR .. "/" .. spec.attr .. "/current_value")
+        local val = cur and math.floor(cur + 0.5) or b.def
+        local opt = optWmi[spec.key]
+        if opt then
+            if nowMs < opt.untilMs then
+                val = opt.value
+            else
+                optWmi[spec.key] = nil
+            end
+        end
+        values[spec.key] = val
+    end
+
+    local pl1 = values.pl1
+    local pl2 = values.pl2
+    local cl = values.cl
+    local tau = values.tau
+    local gpu = values.gpu
+    local ppab = values.ppab
+    local cpuTempLim = values.cpu_temp
+    local gpuTempLim = values.gpu_temp
+    local cpuTempDef = meta.bounds.cpu_temp.def
+    local gpuTempDef = meta.bounds.gpu_temp.def
+
+    local gpuWmi = ppab and string.format("%d+%dW", gpu or 0, ppab) or string.format("%dW", gpu or 0)
+    local powerStr
+    local tempStr
+    local tempCustomLowered = false
+
+    if ec == "custom" then
+        local tauPart = tau and string.format(", %dс", tau) or ""
+        powerStr = string.format("CPU %d/%dW (CL %dW%s) · GPU %s", pl1 or 0, pl2 or 0, cl or 0, tauPart, gpuWmi)
+        tempStr = string.format("CPU %d°C · GPU %d°C", cpuTempLim or cpuTempDef, gpuTempLim or gpuTempDef)
+        tempCustomLowered = (cpuTempLim and cpuTempLim < cpuTempDef) or (gpuTempLim and gpuTempLim < gpuTempDef)
+    else
+        powerStr = string.format("Сток EC (%s)", ec ~= "" and ec or "N/A")
+        if meta.available then
+            tempStr = string.format("Сток EC (в custom: %d° / %d°C)", cpuTempLim or cpuTempDef, gpuTempLim or gpuTempDef)
+        else
+            tempStr = "N/A"
+        end
+    end
+
+    return {
+        available = meta.available,
+        bounds = meta.bounds,
+        values = values,
+        powerStr = powerStr,
+        tempStr = tempStr,
+        tempCustomLowered = tempCustomLowered,
+    }
+end
+
+local function isValidPresetName(raw)
+    local name = trim(raw):lower()
+    if name == "" or #name > 20 then
+        return false, name
+    end
+    if RESERVED_PRESET_NAMES[name] then
+        return false, name
+    end
+    if not name:match("^[a-z0-9][a-z0-9_%-]*$") then
+        return false, name
+    end
+    return true, name
+end
+
+local function buildPresetsList(cfgObj)
+    local list = {}
+    local byName = {}
+    local customMap = (type(cfgObj) == "table" and type(cfgObj.custom_presets) == "table") and cfgObj.custom_presets or {}
+
+    for _, name in ipairs(BUILTIN_PRESETS_ORDER) do
+        local base = BUILTIN_PRESETS[name]
+        local ov = type(customMap[name]) == "table" and customMap[name] or nil
+        local wmi = {}
+        for k, v in pairs(base.wmi) do
+            wmi[k] = v
+        end
+        local powerd = base.powerd
+        local overridden = false
+        if ov and type(ov.wmi) == "table" then
+            overridden = true
+            for k, v in pairs(ov.wmi) do
+                if type(v) == "number" then
+                    wmi[k] = math.floor(v + 0.5)
+                end
+            end
+            if type(ov.powerd) == "boolean" then
+                powerd = ov.powerd
+            end
+        end
+        local item = {
+            name = name,
+            label = base.label,
+            glyph = base.glyph,
+            wmi = wmi,
+            powerd = powerd,
+            builtin = true,
+            overridden = overridden,
+        }
+        table.insert(list, item)
+        byName[name] = item
+    end
+
+    local userNames = {}
+    for name, entry in pairs(customMap) do
+        if type(name) == "string" and not BUILTIN_PRESETS[name] and type(entry) == "table" and type(entry.wmi) == "table" then
+            local ok = isValidPresetName(name)
+            if ok then
+                table.insert(userNames, name)
+            end
+        end
+    end
+    table.sort(userNames)
+
+    for _, name in ipairs(userNames) do
+        if #list >= MAX_PRESET_SLOTS then
+            break
+        end
+        local entry = customMap[name]
+        local wmi = {}
+        for k, v in pairs(entry.wmi) do
+            if type(v) == "number" then
+                wmi[k] = math.floor(v + 0.5)
+            end
+        end
+        local item = {
+            name = name,
+            label = name,
+            glyph = "adjustments",
+            wmi = wmi,
+            powerd = (type(entry.powerd) == "boolean") and entry.powerd or ((wmi.gpu or 0) > 45),
+            builtin = false,
+            overridden = false,
+        }
+        table.insert(list, item)
+        byName[name] = item
+    end
+
+    return list, byName
+end
+
+local function formatPresetTileSub(p, bounds)
+    local w = p.wmi or {}
+    local pl1 = w.pl1 or 55
+    local pl2 = w.pl2 or 125
+    local gpu = w.gpu or 55
+    local ppab = w.ppab
+    local ct = w.cpu_temp
+    local gt = w.gpu_temp
+    local ctDef = (bounds and bounds.cpu_temp and bounds.cpu_temp.def) or 97
+    local gtDef = (bounds and bounds.gpu_temp and bounds.gpu_temp.def) or 87
+    local customTemps = (ct and ct ~= ctDef) or (gt and gt ~= gtDef)
+    if customTemps then
+        return string.format("%d/%dW · %d°/%d°", pl1, pl2, ct or ctDef, gt or gtDef)
+    end
+    if ppab then
+        return string.format("%d/%dW · %d+%d", pl1, pl2, gpu, ppab)
+    end
+    return string.format("%d/%dW · GPU %d", pl1, pl2, gpu)
 end
 
 local function findIgpuDir()
@@ -486,6 +1028,12 @@ local function clearOptimistic(scope)
     if not scope or scope == "all" or scope == "fan" then
         optFan = nil
     end
+    if not scope or scope == "all" or scope == "wmi" then
+        optWmi = {}
+    end
+    if not scope or scope == "all" or scope == "powerd" then
+        optPowerd = nil
+    end
 end
 
 local function setOptimistic(patch, ttlMs)
@@ -512,6 +1060,14 @@ local function setOptimistic(patch, ttlMs)
         optFan = { value = nil, untilMs = untilMs }
     elseif patch.fan ~= nil then
         optFan = { value = patch.fan, untilMs = untilMs }
+    end
+    if patch.wmi ~= nil then
+        for k, v in pairs(patch.wmi) do
+            optWmi[k] = { value = v, untilMs = untilMs }
+        end
+    end
+    if patch.powerd ~= nil then
+        optPowerd = { value = patch.powerd, untilMs = untilMs }
     end
 end
 
@@ -574,7 +1130,7 @@ local function profileBadgeMeta(mode, tdp)
     elseif tdp == "cpu-max" then
         return "cpu-max", "cpu", "tertiary"
     elseif tdp then
-        return "custom", "adjustments", "tertiary"
+        return tdp, "adjustments", "tertiary"
     elseif mode == "low" then
         return "Low", "leaf", "secondary"
     elseif mode == "performance" then
@@ -590,10 +1146,11 @@ local function readSnapshot()
     local srcShort = acMains and "AC" or (acUsbc and "USB-C" or "BAT")
     local srcFull = acMains and "AC (ACAD)" or (acUsbc and "USB-C PD" or "Батарея")
 
-    local stateRaw = noctalia.readFile(STATE_FILE) or ""
-    local cfgRaw = noctalia.readFile(CONFIG_FILE) or ""
+    local stateObj = parseJson(noctalia.readFile(STATE_FILE) or "") or {}
+    local cfgObj = parseJson(noctalia.readFile(CONFIG_FILE) or "") or {}
+
     local ec = readSys(findEcProfilePath())
-    local stateMode = jsonString(stateRaw, "mode")
+    local stateMode = type(stateObj.mode) == "string" and stateObj.mode or nil
     local ecMode = EC_TO_MODE[ec]
     local mode
     if ec == "custom" then
@@ -603,8 +1160,9 @@ local function readSnapshot()
     else
         mode = ecMode or stateMode or (onAc and "balanced" or "low")
     end
-    local tdp = (ec == "custom") and (jsonString(stateRaw, "tdp") or "custom") or nil
-    local fnqTdp = jsonString(cfgRaw, "fnq_custom_tdp") or "game-cool"
+    local stateTdp = type(stateObj.tdp) == "string" and stateObj.tdp or nil
+    local tdp = (ec == "custom") and (stateTdp or "custom") or nil
+    local fnqTdp = type(cfgObj.fnq_custom_tdp) == "string" and cfgObj.fnq_custom_tdp or "game-cool"
 
     local nowMs = readUptimeMs() or 0
     if optMode then
@@ -622,6 +1180,14 @@ local function readSnapshot()
         end
     end
 
+    local effectiveEc = ec
+    if optTdp and nowMs < optTdp.untilMs then
+        effectiveEc = optTdp.value and "custom" or (mode == "low" and "low-power" or mode)
+    end
+
+    -- Presets (built-in + custom_presets from config.json)
+    local presets, presetsByName = buildPresetsList(cfgObj)
+
     -- CPU & RAPL & WMI
     local cpuTemp = readCpuTempC()
     local turboOn = readSys(NO_TURBO) == "0"
@@ -630,25 +1196,23 @@ local function readSnapshot()
     local raplStr = (pl1Uw and pl2Uw)
             and string.format("%d/%d W", math.floor(pl1Uw / 1000000 + 0.5), math.floor(pl2Uw / 1000000 + 0.5))
         or "N/A"
-    local wmiStr
-    if ec == "custom" then
-        local wmiPl1 = readSys(WMI_DIR .. "/ppt_pl1_spl/current_value")
-        local wmiPl2 = readSys(WMI_DIR .. "/ppt_pl2_sppt/current_value")
-        local wmiCl = readSys(WMI_DIR .. "/ppt_cpu_cl/current_value")
-        local wmiGpu = readSys(WMI_DIR .. "/gpu_nv_ctgp/current_value")
-        local wmiPpab = readSys(WMI_DIR .. "/gpu_nv_ppab/current_value")
-        local gpuWmi = wmiPpab ~= ""
-                and string.format("%s+%sW", wmiGpu ~= "" and wmiGpu or "?", wmiPpab)
-            or string.format("%sW", wmiGpu ~= "" and wmiGpu or "?")
-        wmiStr = string.format(
-            "CPU %s/%sW (CL %sW) · GPU %s",
-            wmiPl1 ~= "" and wmiPl1 or "?",
-            wmiPl2 ~= "" and wmiPl2 or "?",
-            wmiCl ~= "" and wmiCl or "?",
-            gpuWmi
-        )
+    local wmi = readWmiInfo(effectiveEc, nowMs)
+
+    -- nvidia-powerd state (zero-fork from state.json + optimistic override)
+    local powerdOn
+    if type(stateObj.powerd) == "boolean" then
+        powerdOn = stateObj.powerd
+    elseif tdp and presetsByName[tdp] then
+        powerdOn = presetsByName[tdp].powerd and onAc
     else
-        wmiStr = string.format("Сток EC (%s)", ec ~= "" and ec or "N/A")
+        powerdOn = (mode == "performance") and onAc
+    end
+    if optPowerd then
+        if nowMs < optPowerd.untilMs then
+            powerdOn = optPowerd.value
+        else
+            optPowerd = nil
+        end
     end
 
     -- Intel iGPU
@@ -675,7 +1239,7 @@ local function readSnapshot()
     local dgpuActive = (dgpuRt ~= "suspended")
 
     -- Fans, RAM, Battery, UI
-    local fanInfo = readFanInfo(ec)
+    local fanInfo = readFanInfo(effectiveEc)
     local mem = readMemInfo()
     local cap = readNum(BAT_DIR .. "/capacity")
     local batStatus = readSys(BAT_DIR .. "/status")
@@ -710,20 +1274,23 @@ local function readSnapshot()
 
     lastFanInfo = fanInfo
 
-    return {
+    local snap = {
         onAc = onAc,
         srcShort = srcShort,
         srcFull = srcFull,
-        ec = ec,
+        ec = effectiveEc,
         mode = mode,
         tdp = tdp,
         fnqTdp = fnqTdp,
+        presets = presets,
+        presetsByName = presetsByName,
         cpuTemp = cpuTemp,
         cpuPct = lastCpuPct,
         pkgWatts = lastPkgWatts,
         turboOn = turboOn,
         raplStr = raplStr,
-        wmiStr = wmiStr,
+        wmi = wmi,
+        powerdOn = powerdOn,
         igpuPct = lastIgpuPct,
         igpuWatts = lastIgpuWatts,
         igpuFreqStr = igpuFreqStr,
@@ -739,14 +1306,18 @@ local function readSnapshot()
         isConservation = isConservation,
         uiOv = uiOv,
     }
+    lastSnapshot = snap
+    renderedPresets = presets
+    return snap
 end
 
 -- ============================================================================
 -- UI Building Blocks
 -- ============================================================================
 
-local function buildSegmentedRow(items, activeVal, compact, inRow)
+local function buildSegmentedRow(items, activeVal, compact, inRow, equalWidth)
     local padV = compact and 5 or 7
+    local padH = (equalWidth == false) and 10 or 6
     local fontSz = compact and 11 or 12
     local glyphSz = compact and 12 or 14
     local segChildren = {}
@@ -768,14 +1339,16 @@ local function buildSegmentedRow(items, activeVal, compact, inRow)
         )
         local segProps = {
             radius = 7,
-            paddingH = 6,
+            paddingH = padH,
             paddingV = padV,
             gap = 5,
             align = "center",
             justify = "center",
-            flexGrow = 1,
             onClick = item.onClick,
         }
+        if equalWidth ~= false then
+            segProps.flexGrow = 1
+        end
         if active then
             segProps.fill = "primary"
         end
@@ -802,100 +1375,276 @@ local function buildHeader(s)
             and string.format("%s · %s · %.1fW", s.srcShort, capStr, s.batWatts)
         or string.format("%s · %s", s.srcShort, capStr)
 
-    local subLine = statusNote
-        or string.format(
-            "EC: %s · %s",
-            s.ec ~= "" and s.ec or "N/A",
-            s.batStatus ~= "" and s.batStatus or s.srcFull
-        )
-
     return ui.row({ justify = "space_between", align = "center", gap = 8 }, {
-        ui.row({ gap = 10, align = "center" }, {
+        ui.row({ gap = 7, align = "center" }, {
             ui.row({
                 fill = "primary/0.16",
-                radius = 10,
-                paddingH = 8,
-                paddingV = 8,
+                radius = 9,
+                paddingH = 7,
+                paddingV = 7,
                 align = "center",
                 justify = "center",
             }, {
-                ui.glyph({ name = badgeGlyph, color = badgeColor, size = 18 }),
+                ui.glyph({ name = badgeGlyph, color = badgeColor, size = 16 }),
             }),
-            ui.column({ gap = 2 }, {
-                ui.row({ gap = 6, align = "center" }, {
-                    ui.label({ text = "LOQ 15IRX10", fontSize = 15, fontWeight = "bold", color = "on_surface" }),
+            ui.column({ gap = 1 }, {
+                ui.row({ gap = 5, align = "center" }, {
+                    ui.label({ text = "LOQ", fontSize = 14, fontWeight = "bold", color = "on_surface" }),
                     ui.row({
                         fill = "surface_container_high",
                         radius = 999,
-                        paddingH = 7,
-                        paddingV = 2,
+                        paddingH = 6,
+                        paddingV = 1,
                         align = "center",
                     }, {
                         ui.label({ text = badgeText, fontSize = 10, fontWeight = "semibold", color = badgeColor }),
                     }),
                 }),
                 ui.label({
-                    text = subLine,
-                    fontSize = 11,
+                    text = statusNote or ("EC: " .. (s.ec ~= "" and s.ec or "N/A")),
+                    fontSize = 10,
                     color = statusNote and "tertiary" or "on_surface_variant",
                 }),
             }),
         }),
+        buildSegmentedRow({
+            { label = "Управление", value = "main", glyph = "settings", onClick = "onTabMain" },
+            { label = "Тюнинг", value = "tune", glyph = "adjustments-horizontal", onClick = "onTabTune" },
+            { label = "Монитор", value = "monitor", glyph = "activity", onClick = "onTabMonitor" },
+        }, activeTab, true, false, false),
         ui.row({
             fill = "surface_container",
             border = CARD_BORDER,
             borderWidth = 1,
             radius = 999,
-            paddingH = 9,
+            paddingH = 8,
             paddingV = 5,
-            gap = 5,
+            gap = 4,
             align = "center",
         }, {
             ui.glyph({
                 name = s.onAc and "bolt" or "battery",
                 color = s.onAc and "primary" or "tertiary",
-                size = 13,
+                size = 12,
             }),
-            ui.label({ text = batPillText, fontSize = 11, fontWeight = "semibold", color = "on_surface" }),
+            ui.label({ text = batPillText, fontSize = 10, fontWeight = "semibold", color = "on_surface" }),
         }),
     })
 end
 
-local function buildProfileTile(glyph, title, sub, active, onClickFn)
+local function mainFocusLayout(s)
+    local presetRows = math.max(1, math.ceil(#s.presets / 3))
+    local hasFan = (s.fanInfo ~= nil and s.fanInfo.writable == true)
+    local fanRow = hasFan and (2 + presetRows) or nil
+    local uiRow = (fanRow or (1 + presetRows)) + 1
+    local batRow = uiRow + 1
+    return {
+        presetRows = presetRows,
+        fanRow = fanRow,
+        uiRow = uiRow,
+        batRow = batRow,
+        totalRows = batRow,
+    }
+end
+
+local function mainRowColCount(s, row)
+    if row == 1 then
+        return 3
+    end
+    local pStart = (row - 2) * 3 + 1
+    if pStart >= 1 and pStart <= #s.presets then
+        return math.min(3, #s.presets - pStart + 1)
+    end
+    return 1
+end
+
+local function syncMainFocusToActive(s)
+    if s.tdp and s.tdp ~= "custom" then
+        for i, p in ipairs(s.presets) do
+            if p.name == s.tdp then
+                kbMainRow = 2 + math.floor((i - 1) / 3)
+                kbMainCol = ((i - 1) % 3) + 1
+                return
+            end
+        end
+    end
+    kbMainRow = 1
+    if s.mode == "low" then
+        kbMainCol = 1
+    elseif s.mode == "performance" then
+        kbMainCol = 3
+    else
+        kbMainCol = 2
+    end
+end
+
+local function getTuneFocusItems(s)
+    local items = {}
+    if s.wmi and s.wmi.available then
+        for _, spec in ipairs(WMI_SPECS) do
+            if s.wmi.bounds[spec.key] and s.wmi.bounds[spec.key].exists then
+                table.insert(items, spec.key)
+            end
+        end
+        table.insert(items, "powerd")
+    end
+    return items
+end
+
+local function buildProfileTile(glyph, title, sub, active, onClickFn, focused)
     local fg = active and "on_primary" or "on_surface"
     local subFg = active and "on_primary" or "on_surface_variant"
+    local borderCol = active and "primary" or CARD_BORDER
+    local borderW = 1
+    if focused then
+        borderCol = active and "on_surface" or "primary"
+        borderW = 2
+    end
     return ui.column({
         fill = active and "primary" or "surface_container",
-        border = active and "primary" or CARD_BORDER,
-        borderWidth = 1,
-        radius = 12,
-        paddingH = 10,
-        paddingV = 9,
-        gap = 4,
+        border = borderCol,
+        borderWidth = borderW,
+        radius = 10,
+        paddingH = 9,
+        paddingV = 8,
+        gap = 3,
         flexGrow = 1,
         onClick = onClickFn,
     }, {
-        ui.row({ gap = 6, align = "center" }, {
-            ui.glyph({ name = glyph, color = fg, size = 15 }),
-            ui.label({ text = title, fontSize = 12, fontWeight = "bold", color = fg }),
+        ui.row({ gap = 5, align = "center" }, {
+            ui.glyph({ name = glyph, color = fg, size = 14 }),
+            ui.label({ text = title, fontSize = 11, fontWeight = "bold", color = fg }),
         }),
-        ui.label({ text = sub, fontSize = 10, color = subFg }),
+        ui.label({ text = sub, fontSize = 9, color = subFg }),
     })
 end
 
 local function buildTilesGrid(s)
-    return ui.column({ gap = 8 }, {
-        ui.row({ gap = 8 }, {
-            buildProfileTile("leaf", "Low", "12/20W · E-cores", (s.mode == "low" and not s.tdp), "onModeLow"),
-            buildProfileTile("bolt", "Balanced", "Сток EC · 144Hz", (s.mode == "balanced" and not s.tdp), "onModeBalanced"),
-            buildProfileTile("flame", "Perf", "Турбо · powerd", (s.mode == "performance" and not s.tdp), "onModePerf"),
+    local function isTileFocused(r, c)
+        return kbActive and activeTab == "main" and kbMainRow == r and kbMainCol == c
+    end
+
+    local rows = {
+        ui.row({ gap = 6 }, {
+            buildProfileTile("leaf", "Low", "12/20W · E-core", (s.mode == "low" and not s.tdp), "onModeLow", isTileFocused(1, 1)),
+            buildProfileTile("bolt", "Balanced", "Сток · 144Hz", (s.mode == "balanced" and not s.tdp), "onModeBalanced", isTileFocused(1, 2)),
+            buildProfileTile("flame", "Perf", "Турбо · powerd", (s.mode == "performance" and not s.tdp), "onModePerf", isTileFocused(1, 3)),
         }),
-        ui.row({ gap = 8 }, {
-            buildProfileTile("device-gamepad-2", "Game-Cool", "55/85W · 95+15W", (s.tdp == "game-cool"), "onTdpGameCool"),
-            buildProfileTile("rocket", "Max", "85/157W · 100+15", (s.tdp == "max"), "onTdpMax"),
-            buildProfileTile("cpu", "CPU-Max", "85/145W · GPU 60", (s.tdp == "cpu-max"), "onTdpCpuMax"),
-        }),
-    })
+    }
+
+    local count = #s.presets
+    local idx = 1
+    local rowNum = 2
+    while idx <= count do
+        local rowTiles = {}
+        for j = 0, 2 do
+            local pIdx = idx + j
+            if pIdx <= count then
+                local p = s.presets[pIdx]
+                local title = (p.name == s.fnqTdp and not p.builtin) and ("★ " .. p.label) or p.label
+                local sub = formatPresetTileSub(p, s.wmi.bounds)
+                table.insert(
+                    rowTiles,
+                    buildProfileTile(
+                        p.glyph,
+                        title,
+                        sub,
+                        (s.tdp == p.name),
+                        "onPresetApply" .. tostring(pIdx),
+                        isTileFocused(rowNum, j + 1)
+                    )
+                )
+            end
+        end
+        table.insert(rows, ui.row({ gap = 6 }, rowTiles))
+        idx = idx + 3
+        rowNum = rowNum + 1
+    end
+
+    if s.wmi.available then
+        local isCustom = (s.ec == "custom")
+        local wmiHeader = isCustom and "WMI Custom активен" or ("Сток EC (" .. (s.ec ~= "" and s.ec or "N/A") .. ")")
+        local powerLine = isCustom
+                and s.wmi.powerStr
+            or string.format("RAPL %s · Turbo %s · Fn+Q → %s", s.raplStr, s.turboOn and "ON" or "OFF", s.fnqTdp)
+        local tempLine = isCustom
+                and ("Лимит темп.: " .. s.wmi.tempStr)
+            or string.format(
+                "WMI темп. (в custom): CPU %d°C · GPU %d°C",
+                s.wmi.values.cpu_temp or s.wmi.bounds.cpu_temp.def,
+                s.wmi.values.gpu_temp or s.wmi.bounds.gpu_temp.def
+            )
+        local tempLineColor = "on_surface_variant"
+        if isCustom then
+            tempLineColor = s.wmi.tempCustomLowered and "tertiary" or "primary"
+        end
+
+        local btnRow = {
+            ui.button({
+                text = "Тюнинг",
+                controlSize = "sm",
+                variant = isCustom and "primary" or "secondary",
+                onClick = "onTabTune",
+            }),
+        }
+        if isCustom then
+            table.insert(
+                btnRow,
+                ui.button({
+                    text = "Сток",
+                    controlSize = "sm",
+                    variant = "secondary",
+                    onClick = "onTdpStock",
+                })
+            )
+        end
+
+        table.insert(
+            rows,
+            ui.column({
+                fill = "surface_container",
+                border = (isCustom and s.wmi.tempCustomLowered) and "tertiary/0.55" or CARD_BORDER,
+                borderWidth = 1,
+                radius = 12,
+                paddingH = 11,
+                paddingV = 9,
+                gap = 5,
+                flexGrow = 1,
+                justify = "space_between",
+            }, {
+                ui.row({ justify = "space_between", align = "center", gap = 6 }, {
+                    ui.row({ gap = 5, align = "center" }, {
+                        ui.glyph({
+                            name = "adjustments-horizontal",
+                            color = isCustom and "primary" or "on_surface_variant",
+                            size = 14,
+                        }),
+                        ui.label({
+                            text = wmiHeader,
+                            fontSize = 11,
+                            fontWeight = "bold",
+                            color = isCustom and "primary" or "on_surface",
+                        }),
+                    }),
+                    ui.row({ gap = 4, align = "center" }, btnRow),
+                }),
+                ui.label({
+                    text = powerLine,
+                    fontSize = 10,
+                    fontWeight = "semibold",
+                    color = "on_surface",
+                }),
+                ui.label({
+                    text = tempLine,
+                    fontSize = 10,
+                    fontWeight = "semibold",
+                    color = tempLineColor,
+                }),
+            })
+        )
+    end
+
+    return ui.column({ gap = 7, flexGrow = 1 }, rows)
 end
 
 local function effectiveFanRpm(fanInfo)
@@ -912,7 +1661,7 @@ local function effectiveFanRpm(fanInfo)
     return 2500
 end
 
-local function buildFanCard(s)
+local function buildFanCard(s, focused)
     local fi = s.fanInfo
     if not fi then
         return nil
@@ -939,18 +1688,18 @@ local function buildFanCard(s)
     end
 
     local children = {
-        ui.row({ justify = "space_between", align = "center", gap = 6 }, {
-            ui.row({ gap = 6, align = "center" }, {
-                ui.glyph({ name = "wind", color = isManual and "primary" or "on_surface_variant", size = 15 }),
-                ui.label({ text = "Кулеры", fontSize = 12, fontWeight = "bold", color = "on_surface" }),
+        ui.row({ justify = "space_between", align = "center", gap = 4 }, {
+            ui.row({ gap = 5, align = "center" }, {
+                ui.glyph({ name = "wind", color = isManual and "primary" or "on_surface_variant", size = 14 }),
+                ui.label({ text = "Кулеры", fontSize = 11, fontWeight = "bold", color = "on_surface" }),
                 ui.label({
-                    text = string.format("%s / %s RPM", f1Str, f2Str),
-                    fontSize = 11,
+                    text = string.format("%s/%s", f1Str, f2Str),
+                    fontSize = 10,
                     color = "on_surface_variant",
                 }),
             }),
-            ui.row({ gap = 6, align = "center" }, {
-                ui.label({ text = targetLabel, fontSize = 11, fontWeight = "semibold", color = targetColor }),
+            ui.row({ gap = 5, align = "center" }, {
+                ui.label({ text = targetLabel, fontSize = 10, fontWeight = "semibold", color = targetColor }),
                 fi.writable
                         and ui.button({
                             text = "Auto",
@@ -1007,28 +1756,58 @@ local function buildFanCard(s)
 
     return ui.column({
         fill = "surface_container",
-        border = CARD_BORDER,
-        borderWidth = 1,
+        border = focused and "primary" or CARD_BORDER,
+        borderWidth = focused and 2 or 1,
         radius = 12,
-        paddingH = 12,
-        paddingV = 10,
-        gap = 7,
+        paddingH = 11,
+        paddingV = 8,
+        gap = 5,
     }, children)
 end
 
-local function buildSystemControlsCard(s)
+local function buildSystemControlsCard(s, uiFocused, batFocused)
+    local uiRowProps = {
+        justify = "space_between",
+        align = "center",
+        gap = 8,
+        radius = 8,
+        paddingH = 4,
+        paddingV = 3,
+    }
+    if uiFocused then
+        uiRowProps.fill = "primary/0.12"
+        uiRowProps.border = "primary"
+        uiRowProps.borderWidth = 1
+    end
+
+    local batRowProps = {
+        justify = "space_between",
+        align = "center",
+        gap = 8,
+        radius = 8,
+        paddingH = 4,
+        paddingV = 3,
+    }
+    if batFocused then
+        batRowProps.fill = "primary/0.12"
+        batRowProps.border = "primary"
+        batRowProps.borderWidth = 1
+    end
+
     return ui.column({
         fill = "surface_container",
         border = CARD_BORDER,
         borderWidth = 1,
         radius = 12,
-        paddingH = 12,
-        paddingV = 10,
-        gap = 9,
+        paddingH = 7,
+        paddingV = 6,
+        gap = 5,
+        flexGrow = 1,
+        justify = "space_between",
     }, {
-        ui.row({ justify = "space_between", align = "center", gap = 10 }, {
+        ui.row(uiRowProps, {
             ui.row({ gap = 6, align = "center" }, {
-                ui.glyph({ name = "device-desktop", color = "on_surface_variant", size = 15 }),
+                ui.glyph({ name = "device-desktop", color = uiFocused and "primary" or "on_surface_variant", size = 15 }),
                 ui.label({ text = "Экран", fontSize = 12, fontWeight = "semibold", color = "on_surface" }),
             }),
             buildSegmentedRow({
@@ -1038,11 +1817,11 @@ local function buildSystemControlsCard(s)
             }, s.uiOv, true, true),
         }),
         ui.separator({ thickness = 1 }),
-        ui.row({ justify = "space_between", align = "center", gap = 8 }, {
+        ui.row(batRowProps, {
             ui.row({ gap = 6, align = "center" }, {
                 ui.glyph({
                     name = s.isConservation and "battery-eco" or "battery-charging",
-                    color = s.isConservation and "primary" or "on_surface_variant",
+                    color = (s.isConservation or batFocused) and "primary" or "on_surface_variant",
                     size = 15,
                 }),
                 ui.column({ gap = 1 }, {
@@ -1062,6 +1841,409 @@ local function buildSystemControlsCard(s)
     })
 end
 
+-- ============================================================================
+-- Real-time WMI Tuner & Custom Preset Manager Tab ("Тюнинг")
+-- ============================================================================
+
+local function effectiveWmiValue(s, key)
+    local b = s.wmi.bounds[key]
+    local raw = wmiDrafts[key]
+    if raw == nil then
+        raw = s.wmi.values[key]
+    end
+    if raw == nil then
+        raw = b.def
+    end
+    return clamp(math.floor(raw + 0.5), b.min, b.max)
+end
+
+local function buildWmiSliderRow(s, spec, focused)
+    local b = s.wmi.bounds[spec.key]
+    if not b or not b.exists then
+        return nil
+    end
+    local val = effectiveWmiValue(s, spec.key)
+    local isDraft = (wmiDrafts[spec.key] ~= nil)
+    local isTemp = (spec.unit == "°C")
+    local valColor = "on_surface"
+    if isDraft then
+        valColor = "tertiary"
+    elseif s.ec == "custom" then
+        if isTemp and val < b.def then
+            valColor = "tertiary"
+        else
+            valColor = "primary"
+        end
+    else
+        valColor = "on_surface_variant"
+    end
+
+    local valText = string.format("%d %s%s", val, spec.unit, isDraft and "*" or "")
+    local rangeText = string.format("(%d–%d)", b.min, b.max)
+
+    local rowProps = {
+        gap = 2,
+        radius = 8,
+        paddingH = 5,
+        paddingV = 2,
+    }
+    if focused then
+        rowProps.fill = "primary/0.12"
+        rowProps.border = "primary"
+        rowProps.borderWidth = 1
+    end
+
+    return ui.column(rowProps, {
+        ui.row({ justify = "space_between", align = "center", gap = 4 }, {
+            ui.label({ text = spec.label, fontSize = 11, fontWeight = "semibold", color = focused and "primary" or "on_surface" }),
+            ui.row({ gap = 4, align = "center" }, {
+                ui.label({ text = rangeText, fontSize = 9, color = "on_surface_variant" }),
+                ui.label({ text = valText, fontSize = 11, fontWeight = "bold", color = valColor }),
+            }),
+        }),
+        ui.row({ gap = 5, align = "center" }, {
+            ui.button({
+                text = "−",
+                controlSize = "sm",
+                variant = "secondary",
+                onClick = "onWmiDown_" .. spec.key,
+            }),
+            ui.slider({
+                min = b.min,
+                max = b.max,
+                step = spec.step,
+                value = val,
+                controlSize = "sm",
+                flexGrow = 1,
+                onChange = "onWmiSlide_" .. spec.key,
+                onDragEnd = "onWmiCommit_" .. spec.key,
+            }),
+            ui.button({
+                text = "+",
+                controlSize = "sm",
+                variant = "secondary",
+                onClick = "onWmiUp_" .. spec.key,
+            }),
+        }),
+    })
+end
+
+local function buildTuneTab(s)
+    if not s.wmi.available then
+        return ui.column({
+            fill = "surface_container",
+            border = CARD_BORDER,
+            borderWidth = 1,
+            radius = 12,
+            padding = 14,
+            gap = 6,
+        }, {
+            ui.label({ text = "Lenovo WMI недоступен", fontSize = 13, fontWeight = "bold", color = "error" }),
+            ui.label({
+                text = "Не найден /sys/class/firmware-attributes/lenovo-wmi-other-0/attributes",
+                fontSize = 11,
+                color = "on_surface_variant",
+            }),
+        })
+    end
+
+    -- 1. Live EC / Custom Status Strip
+    local activeTitle = (s.ec == "custom")
+            and string.format("EC: custom · %s", s.tdp or "manual")
+        or string.format("EC: %s (сток)", s.ec ~= "" and s.ec or "N/A")
+    local activeSub = (s.ec == "custom")
+            and "Ползунки применяют лимиты WMI в реальном времени"
+        or "Изменение ползунка переключит EC в custom"
+
+    local modeStrip = ui.row({
+        fill = "surface_container_low",
+        border = (s.ec == "custom") and "primary/0.45" or CARD_BORDER,
+        borderWidth = 1,
+        radius = 10,
+        paddingH = 11,
+        paddingV = 8,
+        justify = "space_between",
+        align = "center",
+        gap = 8,
+    }, {
+        ui.column({ gap = 2, flexGrow = 1 }, {
+            ui.label({
+                text = activeTitle,
+                fontSize = 11,
+                fontWeight = "bold",
+                color = (s.ec == "custom") and "primary" or "on_surface",
+            }),
+            ui.label({ text = activeSub, fontSize = 10, color = "on_surface_variant" }),
+        }),
+        (s.ec == "custom")
+                and ui.button({
+                    text = "В сток",
+                    controlSize = "sm",
+                    variant = "secondary",
+                    onClick = "onTdpStock",
+                })
+            or ui.button({
+                text = "Вкл. Custom",
+                controlSize = "sm",
+                variant = "primary",
+                onClick = "onWmiApplyAll",
+            }),
+    })
+
+    local tuneItems = getTuneFocusItems(s)
+    local focusedTuneKey = (kbActive and activeTab == "tune") and tuneItems[kbTuneIdx] or nil
+
+    -- 2. CPU WMI Sliders Card (left column)
+    local cpuRows = {
+        ui.row({ justify = "space_between", align = "center", paddingH = 5 }, {
+            ui.row({ gap = 5, align = "center" }, {
+                ui.glyph({ name = "cpu", color = "primary", size = 14 }),
+                ui.label({ text = "CPU · TDP и Температура", fontSize = 11, fontWeight = "bold", color = "on_surface" }),
+            }),
+            ui.label({
+                text = s.cpuTemp and string.format("%d°C", s.cpuTemp) or "",
+                fontSize = 10,
+                fontWeight = "semibold",
+                color = tempColor(s.cpuTemp),
+            }),
+        }),
+    }
+    for _, spec in ipairs(WMI_SPECS) do
+        if spec.group == "cpu" then
+            local row = buildWmiSliderRow(s, spec, focusedTuneKey == spec.key)
+            if row then
+                table.insert(cpuRows, row)
+            end
+        end
+    end
+    local cpuCard = ui.column({
+        fill = "surface_container",
+        border = CARD_BORDER,
+        borderWidth = 1,
+        radius = 12,
+        paddingH = 6,
+        paddingV = 8,
+        gap = 4,
+        flexGrow = 1,
+    }, cpuRows)
+
+    -- 3. GPU WMI Sliders + powerd Card (right column)
+    local gpuLiveTemp = (s.dgpuActive and s.onAc and s.gpu) and string.format("%d°C", s.gpu.temp) or s.dgpuState
+    local gpuRows = {
+        ui.row({ justify = "space_between", align = "center", paddingH = 5 }, {
+            ui.row({ gap = 5, align = "center" }, {
+                ui.glyph({ name = "flame", color = "tertiary", size = 14 }),
+                ui.label({ text = "RTX 5060 · TGP и Темп.", fontSize = 11, fontWeight = "bold", color = "on_surface" }),
+            }),
+            ui.label({
+                text = gpuLiveTemp,
+                fontSize = 10,
+                fontWeight = "semibold",
+                color = (s.gpu and tempColor(s.gpu.temp)) or "on_surface_variant",
+            }),
+        }),
+    }
+    for _, spec in ipairs(WMI_SPECS) do
+        if spec.group == "gpu" then
+            local row = buildWmiSliderRow(s, spec, focusedTuneKey == spec.key)
+            if row then
+                table.insert(gpuRows, row)
+            end
+        end
+    end
+    table.insert(gpuRows, ui.separator({ thickness = 1 }))
+    local powerdFocused = (focusedTuneKey == "powerd")
+    local powerdRowProps = {
+        justify = "space_between",
+        align = "center",
+        gap = 6,
+        radius = 8,
+        paddingH = 5,
+        paddingV = 3,
+    }
+    if powerdFocused then
+        powerdRowProps.fill = "primary/0.12"
+        powerdRowProps.border = "primary"
+        powerdRowProps.borderWidth = 1
+    end
+    table.insert(
+        gpuRows,
+        ui.row(powerdRowProps, {
+            ui.column({ gap = 1 }, {
+                ui.label({ text = "nvidia-powerd (>45W)", fontSize = 11, fontWeight = "semibold", color = powerdFocused and "primary" or "on_surface" }),
+                ui.label({
+                    text = s.powerdOn and "Активен · cTGP/Boost ON" or "Выкл · потолок 45W",
+                    fontSize = 9,
+                    color = "on_surface_variant",
+                }),
+            }),
+            ui.toggle({
+                checked = s.powerdOn,
+                onChange = "onPowerdToggle",
+            }),
+        })
+    )
+    local gpuCard = ui.column({
+        fill = "surface_container",
+        border = CARD_BORDER,
+        borderWidth = 1,
+        radius = 12,
+        paddingH = 6,
+        paddingV = 8,
+        gap = 4,
+        flexGrow = 1,
+        justify = "space_between",
+    }, gpuRows)
+
+    -- 4. Custom Presets Create / Edit / Delete Card (compact horizontal bar)
+    local cleanOk, cleanName = isValidPresetName(presetNameDraft)
+    local targetPreset = cleanOk and s.presetsByName[cleanName] or nil
+
+    local chipItems = {}
+    for i, p in ipairs(s.presets) do
+        local isSelected = (cleanName == p.name) or (cleanName == "" and s.tdp == p.name)
+        local isFnq = (p.name == s.fnqTdp)
+        local chipText = isFnq and ("★ " .. p.label) or p.label
+        table.insert(chipItems, {
+            text = chipText,
+            active = isSelected,
+            onClick = "onTunePick" .. tostring(i),
+        })
+    end
+    table.insert(chipItems, {
+        text = "+ Новый",
+        active = (presetNameDraft == ""),
+        onClick = "onTuneNewPreset",
+    })
+
+    local chipRows = {}
+    local idx = 1
+    while idx <= #chipItems do
+        local r = {}
+        for j = 0, 4 do
+            local item = chipItems[idx + j]
+            if item then
+                table.insert(
+                    r,
+                    ui.button({
+                        text = item.text,
+                        controlSize = "sm",
+                        variant = item.active and "primary" or "secondary",
+                        flexGrow = 1,
+                        onClick = item.onClick,
+                    })
+                )
+            end
+        end
+        table.insert(chipRows, ui.row({ gap = 5 }, r))
+        idx = idx + 5
+    end
+
+    local editorRowChildren = {
+        ui.input({
+            key = "preset_input_" .. tostring(presetInputRev),
+            value = presetNameDraft,
+            placeholder = "имя пресета (напр. silent-game)",
+            flexGrow = 1,
+            controlSize = "sm",
+            submitOnEnter = true,
+            onChange = "onPresetNameChange",
+            onSubmit = "onPresetSave",
+        }),
+        ui.button({
+            text = targetPreset and "Обновить" or "Сохранить",
+            controlSize = "sm",
+            variant = "primary",
+            onClick = "onPresetSave",
+        }),
+    }
+    if targetPreset then
+        if s.fnqTdp ~= targetPreset.name then
+            table.insert(
+                editorRowChildren,
+                ui.button({
+                    text = "На Fn+Q",
+                    controlSize = "sm",
+                    variant = "secondary",
+                    onClick = "onPresetSetFnq",
+                })
+            )
+        end
+        if not targetPreset.builtin then
+            table.insert(
+                editorRowChildren,
+                ui.button({
+                    text = "Удалить",
+                    controlSize = "sm",
+                    variant = "secondary",
+                    onClick = "onPresetDelete",
+                })
+            )
+        elseif targetPreset.overridden then
+            table.insert(
+                editorRowChildren,
+                ui.button({
+                    text = "Сброс",
+                    controlSize = "sm",
+                    variant = "secondary",
+                    onClick = "onPresetDelete",
+                })
+            )
+        end
+    end
+
+    local presetHint = nil
+    if trim(presetNameDraft) ~= "" and not cleanOk then
+        presetHint = "Имя: только a-z, 0-9, '-' и '_', до 20 символов"
+    end
+
+    local presetCardChildren = {
+        ui.row({ justify = "space_between", align = "center" }, {
+            ui.row({ gap = 5, align = "center" }, {
+                ui.glyph({ name = "adjustments", color = "primary", size = 14 }),
+                ui.label({ text = "Пресеты · Создать / Изменить", fontSize = 11, fontWeight = "bold", color = "on_surface" }),
+            }),
+            ui.label({
+                text = targetPreset
+                        and ((s.fnqTdp == targetPreset.name and "★ Fn+Q · " or "") .. (targetPreset.builtin and "встроенный" or "свой"))
+                    or "новый пресет",
+                fontSize = 10,
+                color = (targetPreset and s.fnqTdp == targetPreset.name) and "primary" or "on_surface_variant",
+            }),
+        }),
+    }
+    for _, cr in ipairs(chipRows) do
+        table.insert(presetCardChildren, cr)
+    end
+    table.insert(presetCardChildren, ui.row({ gap = 6, align = "center" }, editorRowChildren))
+    if presetHint then
+        table.insert(presetCardChildren, ui.label({ text = presetHint, fontSize = 10, color = "error" }))
+    end
+
+    local presetCard = ui.column({
+        fill = "surface_container",
+        border = CARD_BORDER,
+        borderWidth = 1,
+        radius = 12,
+        paddingH = 10,
+        paddingV = 8,
+        gap = 6,
+    }, presetCardChildren)
+
+    return ui.column({ gap = 8 }, {
+        modeStrip,
+        ui.row({ gap = 8, align = "stretch" }, {
+            cpuCard,
+            gpuCard,
+        }),
+        presetCard,
+    })
+end
+
+-- ============================================================================
+-- Monitor Tab ("Монитор")
+-- ============================================================================
+
 local function buildKvRow(k, v, vColor)
     return ui.row({ justify = "space_between", align = "center", gap = 8 }, {
         ui.label({ text = k, fontSize = 11, color = "on_surface_variant" }),
@@ -1075,23 +2257,23 @@ local function buildRingMetric(title, valueText, subText, progress, fillColor)
         border = CARD_BORDER,
         borderWidth = 1,
         radius = 12,
-        paddingH = 10,
-        paddingV = 10,
-        gap = 6,
+        paddingH = 6,
+        paddingV = 8,
+        gap = 5,
         align = "center",
         flexGrow = 1,
     }, {
-        ui.label({ text = title, fontSize = 11, fontWeight = "bold", color = "on_surface_variant" }),
+        ui.label({ text = title, fontSize = 10, fontWeight = "bold", color = "on_surface_variant" }),
         ui.ring({
             progress = clamp(progress or 0.0, 0.0, 1.0),
             fill = fillColor or "primary",
             track = "surface_container_highest",
             thickness = 5,
-            width = 50,
-            height = 50,
+            width = 44,
+            height = 44,
         }),
-        ui.label({ text = valueText, fontSize = 14, fontWeight = "bold", color = "on_surface" }),
-        ui.label({ text = subText, fontSize = 10, color = "on_surface_variant" }),
+        ui.label({ text = valueText, fontSize = 12, fontWeight = "bold", color = "on_surface" }),
+        ui.label({ text = subText, fontSize = 9, color = "on_surface_variant" }),
     })
 end
 
@@ -1158,6 +2340,8 @@ local function buildMonitorTab(s)
         paddingH = 12,
         paddingV = 10,
         gap = 6,
+        flexGrow = 1,
+        justify = "space_between",
     }, {
         ui.row({ justify = "space_between", align = "center" }, {
             ui.label({ text = "Динамика (пока открыто)", fontSize = 11, fontWeight = "bold", color = "on_surface_variant" }),
@@ -1173,9 +2357,14 @@ local function buildMonitorTab(s)
             color2 = "tertiary",
             lineWidth = 2,
             fillOpacity = 0.16,
-            height = 68,
+            height = 104,
         }),
     })
+
+    local wmiTempColor = "on_surface_variant"
+    if s.ec == "custom" then
+        wmiTempColor = s.wmi.tempCustomLowered and "tertiary" or "primary"
+    end
 
     local detailRows = {
         buildKvRow(
@@ -1190,7 +2379,8 @@ local function buildMonitorTab(s)
             tempColor(s.cpuTemp)
         ),
         buildKvRow("Intel RAPL", s.raplStr),
-        buildKvRow("WMI Лимиты", s.wmiStr, s.ec == "custom" and "primary" or "on_surface_variant"),
+        buildKvRow("WMI Лимиты", s.wmi.powerStr, s.ec == "custom" and "primary" or "on_surface_variant"),
+        buildKvRow("WMI Темп. лимит", s.wmi.tempStr, wmiTempColor),
         buildKvRow(
             "Intel iGPU",
             string.format(
@@ -1271,14 +2461,17 @@ local function buildMonitorTab(s)
         border = CARD_BORDER,
         borderWidth = 1,
         radius = 12,
-        paddingH = 12,
-        paddingV = 10,
-        gap = 6,
+        paddingH = 11,
+        paddingV = 9,
+        gap = 5,
+        flexGrow = 1,
     }, detailRows)
 
-    return ui.column({ gap = 10 }, {
-        ringsRow,
-        graphCard,
+    return ui.row({ gap = 8, align = "stretch" }, {
+        ui.column({ gap = 8, width = 285 }, {
+            ringsRow,
+            graphCard,
+        }),
         tableCard,
     })
 end
@@ -1293,52 +2486,91 @@ render = function()
     end
     local s = readSnapshot()
 
+    if not presetNameTouched then
+        if s.tdp and s.tdp ~= "custom" and s.presetsByName[s.tdp] and presetNameDraft ~= s.tdp then
+            presetNameDraft = s.tdp
+            presetInputRev = presetInputRev + 1
+        end
+    end
+
     local root = {
         buildHeader(s),
-        buildSegmentedRow({
-            { label = "Управление", value = "main", glyph = "sliders", onClick = "onTabMain" },
-            { label = "Монитор", value = "monitor", glyph = "activity", onClick = "onTabMonitor" },
-        }, activeTab, true, false),
     }
 
     if activeTab == "monitor" then
         table.insert(root, buildMonitorTab(s))
+    elseif activeTab == "tune" then
+        table.insert(root, buildTuneTab(s))
     else
+        local layout = mainFocusLayout(s)
         local cpuT = s.cpuTemp and (tostring(s.cpuTemp) .. "°") or "--°"
         local gpuT = (s.dgpuActive and s.onAc and s.gpu) and (tostring(s.gpu.temp) .. "°") or (s.dgpuActive and s.dgpuState or "D3cold")
         local ramP = s.mem and (tostring(math.floor(s.mem.ratio * 100 + 0.5)) .. "%") or "--%"
         local fanR = (s.fanInfo and s.fanInfo.f1) and (tostring(math.floor(s.fanInfo.f1 + 0.5)) .. " RPM") or "-- RPM"
+        local statusItems = {
+            ui.label({ text = "CPU " .. cpuT, fontSize = 11, fontWeight = "semibold", color = tempColor(s.cpuTemp) }),
+            ui.label({ text = "GPU " .. gpuT, fontSize = 11, fontWeight = "semibold", color = (s.gpu and tempColor(s.gpu.temp)) or "on_surface_variant" }),
+            ui.label({ text = "RAM " .. ramP, fontSize = 11, fontWeight = "semibold", color = "on_surface" }),
+            ui.label({ text = "Кулеры " .. fanR, fontSize = 11, color = "on_surface_variant" }),
+            ui.label({
+                text = "RAPL " .. s.raplStr,
+                fontSize = 11,
+                color = "on_surface_variant",
+            }),
+        }
         table.insert(
             root,
             ui.row({
                 fill = "surface_container_low",
                 border = CARD_BORDER,
                 borderWidth = 1,
-                radius = 10,
+                radius = 9,
                 paddingH = 12,
-                paddingV = 7,
+                paddingV = 6,
                 justify = "space_between",
                 align = "center",
-            }, {
-                ui.label({ text = "CPU " .. cpuT, fontSize = 11, fontWeight = "semibold", color = tempColor(s.cpuTemp) }),
-                ui.label({ text = "GPU " .. gpuT, fontSize = 11, fontWeight = "semibold", color = (s.gpu and tempColor(s.gpu.temp)) or "on_surface_variant" }),
-                ui.label({ text = "RAM " .. ramP, fontSize = 11, fontWeight = "semibold", color = "on_surface" }),
-                ui.label({ text = fanR, fontSize = 11, color = "on_surface_variant" }),
+            }, statusItems)
+        )
+
+        local rightColChildren = {}
+        local fanFocused = kbActive and (layout.fanRow ~= nil) and (kbMainRow == layout.fanRow)
+        local fanCard = buildFanCard(s, fanFocused)
+        if fanCard then
+            table.insert(rightColChildren, fanCard)
+        end
+        local uiFocused = kbActive and (kbMainRow == layout.uiRow)
+        local batFocused = kbActive and (kbMainRow == layout.batRow)
+        table.insert(rightColChildren, buildSystemControlsCard(s, uiFocused, batFocused))
+
+        table.insert(
+            root,
+            ui.row({ gap = 8, align = "stretch" }, {
+                buildTilesGrid(s),
+                ui.column({ gap = 8, width = 290 }, rightColChildren),
             })
         )
-        table.insert(root, buildTilesGrid(s))
-        local fanCard = buildFanCard(s)
-        if fanCard then
-            table.insert(root, fanCard)
-        end
-        table.insert(root, buildSystemControlsCard(s))
     end
 
     if errorNote then
         table.insert(root, ui.label({ text = errorNote, fontSize = 11, color = "error" }))
     end
 
-    panel.render(ui.column({ gap = 10, padding = 14 }, root))
+    local kbHint
+    if activeTab == "tune" then
+        kbHint = "Tab / 1–3 вкладки · ↑↓ параметр · ←→ шаг (Shift ±1) · Ctrl+S сохранить · Ctrl+R сток · Esc закрыть"
+    elseif activeTab == "monitor" then
+        kbHint = "Tab / 1–3 вкладки · R обновить · Esc закрыть"
+    else
+        kbHint = "Tab / 1–3 вкладки · ←↑↓→ / hjkl навигация · Enter выбор / Auto · Ctrl+R сток · Esc закрыть"
+    end
+    table.insert(
+        root,
+        ui.row({ justify = "center", align = "center" }, {
+            ui.label({ text = kbHint, fontSize = 9, color = "on_surface_variant" }),
+        })
+    )
+
+    panel.render(ui.column({ gap = 7, padding = 12 }, root))
 end
 
 -- ============================================================================
@@ -1377,6 +2609,10 @@ function onOpen()
     statusNote = nil
     errorNote = nil
     fanDraftRpm = nil
+    wmiDrafts = {}
+    presetNameTouched = false
+    kbActive = false
+    kbTuneIdx = 1
     gpuTick = 0
     lastGpuPollTick = -10
     gpuCooldownTicks = 4
@@ -1384,6 +2620,8 @@ function onOpen()
     sampleCounters(true)
     setPanelTicks(true)
     pollNvidiaIfActiveOnAc(true)
+    local s0 = readSnapshot()
+    syncMainFocusToActive(s0)
     render()
     scheduleFallbackTick(sid, "0.4")
 end
@@ -1392,6 +2630,8 @@ function onClose()
     isOpen = false
     openSession = openSession + 1
     fanDraftRpm = nil
+    wmiDrafts = {}
+    kbActive = false
     setPanelTicks(false)
 end
 
@@ -1413,7 +2653,7 @@ function onIpc(event, payload)
         local key = trim(tostring(payload))
         if key == "low" or key == "balanced" or key == "performance" then
             setOptimistic({ mode = key, clearTdp = true, clearFan = true }, 4500)
-        elseif key == "game-cool" or key == "max" or key == "cpu-max" or key == "custom" then
+        elseif key ~= "" then
             setOptimistic({ mode = "performance", tdp = key }, 4500)
         end
         if isOpen then
@@ -1422,6 +2662,8 @@ function onIpc(event, payload)
     elseif event == "refresh" then
         clearOptimistic("mode")
         clearOptimistic("fan")
+        clearOptimistic("wmi")
+        clearOptimistic("powerd")
         fanDraftRpm = nil
         statusNote = nil
         if isOpen then
@@ -1432,11 +2674,16 @@ function onIpc(event, payload)
 end
 
 -- ============================================================================
--- Control Callbacks
+-- Control Callbacks: Tabs, Modes, Presets, UI, Battery
 -- ============================================================================
 
 function onTabMain()
     activeTab = "main"
+    render()
+end
+
+function onTabTune()
+    activeTab = "tune"
     render()
 end
 
@@ -1446,28 +2693,78 @@ function onTabMonitor()
 end
 
 function onModeLow()
-    runCmd("loq-power mode low", "Переключаю на Low...", { mode = "low", clearTdp = true, clearFan = true }, true, "mode")
+    wmiDrafts = {}
+    runCmd("loq-power mode low", "Переключаю на Low...", { mode = "low", clearTdp = true, clearFan = true, powerd = false }, true, "mode")
 end
 
 function onModeBalanced()
-    runCmd("loq-power mode balanced", "Переключаю на Balanced...", { mode = "balanced", clearTdp = true, clearFan = true }, true, "mode")
+    wmiDrafts = {}
+    runCmd("loq-power mode balanced", "Переключаю на Balanced...", { mode = "balanced", clearTdp = true, clearFan = true, powerd = false }, true, "mode")
 end
 
 function onModePerf()
-    runCmd("loq-power mode performance", "Переключаю на Performance...", { mode = "performance", clearTdp = true, clearFan = true }, true, "mode")
+    wmiDrafts = {}
+    runCmd("loq-power mode performance", "Переключаю на Performance...", { mode = "performance", clearTdp = true, clearFan = true, powerd = isOnAc() }, true, "mode")
 end
 
-function onTdpGameCool()
-    runCmd("loq-power tdp apply game-cool", "Применяю game-cool...", { mode = "performance", tdp = "game-cool" }, false, "mode")
+function onTdpStock()
+    wmiDrafts = {}
+    runCmd("loq-power tdp stock", "Сбрасываю в сток EC...", { clearTdp = true, clearFan = true }, false, "mode")
 end
 
-function onTdpMax()
-    runCmd("loq-power tdp apply max", "Применяю max...", { mode = "performance", tdp = "max" }, false, "mode")
+local function applyPresetByIndex(idx)
+    local p = renderedPresets[idx]
+    if not p then
+        return
+    end
+    wmiDrafts = {}
+    presetNameDraft = p.name
+    presetNameTouched = true
+    presetInputRev = presetInputRev + 1
+    runCmd(
+        "loq-power tdp apply " .. p.name,
+        "Применяю " .. p.name .. "...",
+        { mode = "performance", tdp = p.name, wmi = p.wmi, powerd = p.powerd and isOnAc() },
+        false,
+        "mode"
+    )
 end
 
-function onTdpCpuMax()
-    runCmd("loq-power tdp apply cpu-max", "Применяю cpu-max...", { mode = "performance", tdp = "cpu-max" }, false, "mode")
+local function pickTunePresetByIndex(idx)
+    applyPresetByIndex(idx)
 end
+
+function onPresetApply1() applyPresetByIndex(1) end
+function onPresetApply2() applyPresetByIndex(2) end
+function onPresetApply3() applyPresetByIndex(3) end
+function onPresetApply4() applyPresetByIndex(4) end
+function onPresetApply5() applyPresetByIndex(5) end
+function onPresetApply6() applyPresetByIndex(6) end
+function onPresetApply7() applyPresetByIndex(7) end
+function onPresetApply8() applyPresetByIndex(8) end
+function onPresetApply9() applyPresetByIndex(9) end
+function onPresetApply10() applyPresetByIndex(10) end
+function onPresetApply11() applyPresetByIndex(11) end
+function onPresetApply12() applyPresetByIndex(12) end
+function onPresetApply13() applyPresetByIndex(13) end
+function onPresetApply14() applyPresetByIndex(14) end
+function onPresetApply15() applyPresetByIndex(15) end
+
+function onTunePick1() pickTunePresetByIndex(1) end
+function onTunePick2() pickTunePresetByIndex(2) end
+function onTunePick3() pickTunePresetByIndex(3) end
+function onTunePick4() pickTunePresetByIndex(4) end
+function onTunePick5() pickTunePresetByIndex(5) end
+function onTunePick6() pickTunePresetByIndex(6) end
+function onTunePick7() pickTunePresetByIndex(7) end
+function onTunePick8() pickTunePresetByIndex(8) end
+function onTunePick9() pickTunePresetByIndex(9) end
+function onTunePick10() pickTunePresetByIndex(10) end
+function onTunePick11() pickTunePresetByIndex(11) end
+function onTunePick12() pickTunePresetByIndex(12) end
+function onTunePick13() pickTunePresetByIndex(13) end
+function onTunePick14() pickTunePresetByIndex(14) end
+function onTunePick15() pickTunePresetByIndex(15) end
 
 function onUiAuto()
     runCmd("loq-power ui auto", "Экран: Auto...", { ui = "auto" }, false, "ui")
@@ -1489,7 +2786,457 @@ function onBatToggle(checked)
     end
 end
 
+-- ============================================================================
+-- Real-time WMI Tuner Callbacks
+-- ============================================================================
+
+local function commitWmiChanges(changes, noteText)
+    local parts = { "loq-power", "tdp", "set" }
+    local optPatchWmi = {}
+    for _, spec in ipairs(WMI_SPECS) do
+        local v = changes[spec.key]
+        if v ~= nil then
+            table.insert(parts, spec.flag)
+            table.insert(parts, tostring(v))
+            optPatchWmi[spec.key] = v
+            wmiDrafts[spec.key] = nil
+        end
+    end
+    if #parts <= 3 then
+        return
+    end
+    table.insert(parts, "--no-notify")
+    local patch = { tdp = "custom", wmi = optPatchWmi }
+    if (changes.gpu and changes.gpu > 45) or changes.ppab ~= nil then
+        if isOnAc() then
+            patch.powerd = true
+        end
+    end
+    runCmd(table.concat(parts, " "), noteText or "Применяю WMI...", patch, false, "wmi")
+end
+
+local function handleWmiSlide(key, val)
+    local num = tonumber(val)
+    local s = lastSnapshot
+    if not num or not s or not s.wmi.bounds[key] then
+        return
+    end
+    local b = s.wmi.bounds[key]
+    wmiDrafts[key] = clamp(math.floor(num + 0.5), b.min, b.max)
+    render()
+end
+
+local function handleWmiCommit(key, val)
+    wmiStepSeq[key] = (wmiStepSeq[key] or 0) + 1
+    local s = lastSnapshot
+    if not s or not s.wmi.bounds[key] then
+        return
+    end
+    local b = s.wmi.bounds[key]
+    local num = tonumber(val) or wmiDrafts[key] or s.wmi.values[key]
+    if not num then
+        return
+    end
+    local target = clamp(math.floor(num + 0.5), b.min, b.max)
+    local changes = { [key] = target }
+
+    -- Maintain PL2 >= PL1 invariant smoothly
+    if key == "pl1" then
+        local curPl2 = effectiveWmiValue(s, "pl2")
+        if curPl2 < target then
+            changes.pl2 = clamp(target, s.wmi.bounds.pl2.min, s.wmi.bounds.pl2.max)
+        end
+    elseif key == "pl2" then
+        local curPl1 = effectiveWmiValue(s, "pl1")
+        if curPl1 > target then
+            changes.pl1 = clamp(target, s.wmi.bounds.pl1.min, s.wmi.bounds.pl1.max)
+        end
+    end
+
+    local spec = WMI_SPEC_BY_KEY[key]
+    commitWmiChanges(changes, string.format("%s: %d %s...", spec.label, target, spec.unit))
+end
+
+local function handleWmiStep(key, delta)
+    local s = lastSnapshot
+    if not s or not s.wmi.bounds[key] then
+        return
+    end
+    local b = s.wmi.bounds[key]
+    local cur = effectiveWmiValue(s, key)
+    local nextVal = clamp(cur + delta, b.min, b.max)
+    wmiDrafts[key] = nextVal
+    wmiStepSeq[key] = (wmiStepSeq[key] or 0) + 1
+    local myStep = wmiStepSeq[key]
+    local mySession = openSession
+    render()
+    noctalia.runAsync("sleep 0.28", function()
+        if not isOpen or mySession ~= openSession or myStep ~= wmiStepSeq[key] then
+            return
+        end
+        handleWmiCommit(key, nextVal)
+    end)
+end
+
+function onWmiSlide_pl1(v) handleWmiSlide("pl1", v) end
+function onWmiCommit_pl1(v) handleWmiCommit("pl1", v) end
+function onWmiDown_pl1() handleWmiStep("pl1", -5) end
+function onWmiUp_pl1() handleWmiStep("pl1", 5) end
+
+function onWmiSlide_pl2(v) handleWmiSlide("pl2", v) end
+function onWmiCommit_pl2(v) handleWmiCommit("pl2", v) end
+function onWmiDown_pl2() handleWmiStep("pl2", -5) end
+function onWmiUp_pl2() handleWmiStep("pl2", 5) end
+
+function onWmiSlide_cl(v) handleWmiSlide("cl", v) end
+function onWmiCommit_cl(v) handleWmiCommit("cl", v) end
+function onWmiDown_cl() handleWmiStep("cl", -5) end
+function onWmiUp_cl() handleWmiStep("cl", 5) end
+
+function onWmiSlide_tau(v) handleWmiSlide("tau", v) end
+function onWmiCommit_tau(v) handleWmiCommit("tau", v) end
+function onWmiDown_tau() handleWmiStep("tau", -4) end
+function onWmiUp_tau() handleWmiStep("tau", 4) end
+
+function onWmiSlide_cpu_temp(v) handleWmiSlide("cpu_temp", v) end
+function onWmiCommit_cpu_temp(v) handleWmiCommit("cpu_temp", v) end
+function onWmiDown_cpu_temp() handleWmiStep("cpu_temp", -1) end
+function onWmiUp_cpu_temp() handleWmiStep("cpu_temp", 1) end
+
+function onWmiSlide_gpu(v) handleWmiSlide("gpu", v) end
+function onWmiCommit_gpu(v) handleWmiCommit("gpu", v) end
+function onWmiDown_gpu() handleWmiStep("gpu", -5) end
+function onWmiUp_gpu() handleWmiStep("gpu", 5) end
+
+function onWmiSlide_ppab(v) handleWmiSlide("ppab", v) end
+function onWmiCommit_ppab(v) handleWmiCommit("ppab", v) end
+function onWmiDown_ppab() handleWmiStep("ppab", -1) end
+function onWmiUp_ppab() handleWmiStep("ppab", 1) end
+
+function onWmiSlide_gpu_temp(v) handleWmiSlide("gpu_temp", v) end
+function onWmiCommit_gpu_temp(v) handleWmiCommit("gpu_temp", v) end
+function onWmiDown_gpu_temp() handleWmiStep("gpu_temp", -1) end
+function onWmiUp_gpu_temp() handleWmiStep("gpu_temp", 1) end
+
+function onWmiApplyAll()
+    local s = lastSnapshot
+    if not s or not s.wmi.available then
+        return
+    end
+    local changes = {}
+    for _, spec in ipairs(WMI_SPECS) do
+        if s.wmi.bounds[spec.key].exists then
+            changes[spec.key] = effectiveWmiValue(s, spec.key)
+        end
+    end
+    commitWmiChanges(changes, "Активирую Custom WMI...")
+end
+
+function onPowerdToggle(checked)
+    local on = (checked == true)
+    runCmd(
+        "loq-power gpu powerd " .. (on and "on" or "off"),
+        on and "Запускаю nvidia-powerd..." or "Останавливаю nvidia-powerd...",
+        { powerd = on },
+        false,
+        "powerd"
+    )
+end
+
+-- ============================================================================
+-- Custom Preset Editor Callbacks
+-- ============================================================================
+
+function onTuneNewPreset()
+    presetNameDraft = ""
+    presetNameTouched = true
+    presetInputRev = presetInputRev + 1
+    errorNote = nil
+    render()
+end
+
+function onPresetNameChange(val)
+    presetNameDraft = tostring(val or "")
+    presetNameTouched = true
+    errorNote = nil
+    render()
+end
+
+function onPresetSave()
+    local s = lastSnapshot
+    if not s or not s.wmi.available then
+        return
+    end
+    local ok, name = isValidPresetName(presetNameDraft)
+    if not ok then
+        errorNote = "Имя пресета: a-z, 0-9, '-' или '_' (до 20 символов, не служебное)"
+        render()
+        return
+    end
+
+    local parts = { "loq-power", "tdp", "save", name }
+    local savedWmi = {}
+    for _, spec in ipairs(WMI_SPECS) do
+        if s.wmi.bounds[spec.key].exists then
+            local v = effectiveWmiValue(s, spec.key)
+            savedWmi[spec.key] = v
+            table.insert(parts, spec.flag)
+            table.insert(parts, tostring(v))
+        end
+    end
+    table.insert(parts, "--powerd")
+    table.insert(parts, s.powerdOn and "on" or "off")
+    table.insert(parts, "--apply")
+    table.insert(parts, "--no-notify")
+
+    presetNameDraft = name
+    presetNameTouched = true
+    wmiDrafts = {}
+    runCmd(
+        table.concat(parts, " "),
+        "Сохраняю пресет «" .. name .. "»...",
+        { mode = "performance", tdp = name, wmi = savedWmi, powerd = s.powerdOn and isOnAc() },
+        false,
+        "mode"
+    )
+end
+
+function onPresetSetFnq()
+    local ok, name = isValidPresetName(presetNameDraft)
+    local s = lastSnapshot
+    if not ok or not s or not s.presetsByName[name] then
+        return
+    end
+    runCmd("loq-power tdp default " .. name, "Fn+Q custom → " .. name .. "...", nil, false, "all")
+end
+
+function onPresetDelete()
+    local ok, name = isValidPresetName(presetNameDraft)
+    local s = lastSnapshot
+    if not ok or not s then
+        return
+    end
+    local target = s.presetsByName[name]
+    if not target then
+        return
+    end
+    if not target.builtin then
+        presetNameDraft = ""
+        presetNameTouched = true
+        presetInputRev = presetInputRev + 1
+    end
+    local msg = target.builtin and ("Сбрасываю «" .. name .. "»...") or ("Удаляю «" .. name .. "»...")
+    runCmd("loq-power tdp delete " .. name, msg, nil, false, "all")
+end
+
+-- ============================================================================
+-- Keyboard Navigation (`onKey` via `capture_keys` + `keyboard_focus = "exclusive"`)
+-- ============================================================================
+
+local TAB_ORDER = { "main", "tune", "monitor" }
+local UI_MODES = { "auto", "low", "full" }
+
+local function stepUiOverride(cur, delta)
+    local curIdx = 1
+    for i, m in ipairs(UI_MODES) do
+        if m == cur then
+            curIdx = i
+            break
+        end
+    end
+    local nxt = UI_MODES[((curIdx - 1 + delta) % #UI_MODES) + 1]
+    if nxt == "auto" then
+        onUiAuto()
+    elseif nxt == "low" then
+        onUiLow()
+    else
+        onUiFull()
+    end
+end
+
+function onKey(chord, pressed, repeated)
+    if not pressed or not isOpen then
+        return
+    end
+    local k = trim(tostring(chord or "")):lower()
+    if k == "" then
+        return
+    end
+    local s = lastSnapshot or readSnapshot()
+
+    -- Tab switching (ignore key-repeat)
+    if not repeated then
+        if k == "1" then
+            activeTab = "main"
+            kbActive = true
+            render()
+            return
+        elseif k == "2" then
+            activeTab = "tune"
+            kbActive = true
+            render()
+            return
+        elseif k == "3" then
+            activeTab = "monitor"
+            kbActive = true
+            render()
+            return
+        elseif k == "tab" or k == "shift+tab" or k == "iso_left_tab" or k == "shift+iso_left_tab" then
+            local delta = (k == "tab") and 1 or -1
+            local curIdx = 1
+            for i, t in ipairs(TAB_ORDER) do
+                if t == activeTab then
+                    curIdx = i
+                    break
+                end
+            end
+            activeTab = TAB_ORDER[((curIdx - 1 + delta) % #TAB_ORDER) + 1]
+            kbActive = true
+            render()
+            return
+        elseif k == "ctrl+r" then
+            onTdpStock()
+            return
+        elseif k == "ctrl+s" then
+            if activeTab == "tune" then
+                onPresetSave()
+            end
+            return
+        elseif k == "r" and activeTab == "monitor" then
+            pollNvidiaIfActiveOnAc(true)
+            refreshTelemetryTick()
+            return
+        end
+    end
+
+    if activeTab == "main" then
+        local layout = mainFocusLayout(s)
+        if not kbActive then
+            syncMainFocusToActive(s)
+        end
+        kbActive = true
+
+        if k == "up" or k == "k" then
+            kbMainRow = ((kbMainRow - 2) % layout.totalRows) + 1
+            kbMainCol = clamp(kbMainCol, 1, mainRowColCount(s, kbMainRow))
+            render()
+            return
+        elseif k == "down" or k == "j" then
+            kbMainRow = (kbMainRow % layout.totalRows) + 1
+            kbMainCol = clamp(kbMainCol, 1, mainRowColCount(s, kbMainRow))
+            render()
+            return
+        elseif k == "left" or k == "h" or k == "minus" then
+            if layout.fanRow and kbMainRow == layout.fanRow then
+                onFanStepDown()
+            elseif kbMainRow == layout.uiRow then
+                stepUiOverride(s.uiOv, -1)
+            elseif kbMainRow == layout.batRow then
+                if not repeated then
+                    onBatToggle(not s.isConservation)
+                end
+            else
+                local cols = mainRowColCount(s, kbMainRow)
+                kbMainCol = ((kbMainCol - 2) % cols) + 1
+                render()
+            end
+            return
+        elseif k == "right" or k == "l" or k == "equal" then
+            if layout.fanRow and kbMainRow == layout.fanRow then
+                onFanStepUp()
+            elseif kbMainRow == layout.uiRow then
+                stepUiOverride(s.uiOv, 1)
+            elseif kbMainRow == layout.batRow then
+                if not repeated then
+                    onBatToggle(not s.isConservation)
+                end
+            else
+                local cols = mainRowColCount(s, kbMainRow)
+                kbMainCol = (kbMainCol % cols) + 1
+                render()
+            end
+            return
+        elseif (k == "return" or k == "space") and not repeated then
+            if kbMainRow == 1 then
+                if kbMainCol == 1 then
+                    onModeLow()
+                elseif kbMainCol == 2 then
+                    onModeBalanced()
+                else
+                    onModePerf()
+                end
+            elseif layout.fanRow and kbMainRow == layout.fanRow then
+                onFanAuto()
+            elseif kbMainRow == layout.uiRow then
+                stepUiOverride(s.uiOv, 1)
+            elseif kbMainRow == layout.batRow then
+                onBatToggle(not s.isConservation)
+            else
+                local pIdx = (kbMainRow - 2) * 3 + kbMainCol
+                applyPresetByIndex(pIdx)
+            end
+            return
+        end
+    elseif activeTab == "tune" then
+        local items = getTuneFocusItems(s)
+        if #items == 0 then
+            return
+        end
+        kbActive = true
+        kbTuneIdx = clamp(kbTuneIdx, 1, #items)
+
+        if k == "up" or k == "k" then
+            kbTuneIdx = ((kbTuneIdx - 2) % #items) + 1
+            render()
+            return
+        elseif k == "down" or k == "j" then
+            kbTuneIdx = (kbTuneIdx % #items) + 1
+            render()
+            return
+        elseif k == "left" or k == "h" or k == "minus" or k == "shift+left" then
+            local key = items[kbTuneIdx]
+            if key == "powerd" then
+                if not repeated then
+                    onPowerdToggle(not s.powerdOn)
+                end
+            else
+                local spec = WMI_SPEC_BY_KEY[key]
+                if spec then
+                    local delta = (k == "shift+left") and 1 or spec.btnStep
+                    handleWmiStep(key, -delta)
+                end
+            end
+            return
+        elseif k == "right" or k == "l" or k == "equal" or k == "shift+right" then
+            local key = items[kbTuneIdx]
+            if key == "powerd" then
+                if not repeated then
+                    onPowerdToggle(not s.powerdOn)
+                end
+            else
+                local spec = WMI_SPEC_BY_KEY[key]
+                if spec then
+                    local delta = (k == "shift+right") and 1 or spec.btnStep
+                    handleWmiStep(key, delta)
+                end
+            end
+            return
+        elseif (k == "return" or k == "space") and not repeated then
+            local key = items[kbTuneIdx]
+            if key == "powerd" then
+                onPowerdToggle(not s.powerdOn)
+            elseif s.ec ~= "custom" then
+                onWmiApplyAll()
+            end
+            return
+        end
+    end
+end
+
+-- ============================================================================
 -- Fan 100 RPM Precision Controls
+-- ============================================================================
+
 local function commitFanRpm(rpm)
     local step = (lastFanInfo and lastFanInfo.step) or FAN_DEFAULT_STEP
     local target = clamp(roundStep(rpm, step), FAN_MIN_RPM, FAN_MAX_RPM)

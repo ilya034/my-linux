@@ -8,7 +8,7 @@
 
 Вся логика разделена на **4 независимых слоя**, чтобы профили ОС, кастомные лимиты TDP/TGP, встроенный EC Lenovo и фоновые фиксы железа не конфликтовали между собой:
 
-1. **Верхнеуровневый режим (`loq-power mode`)** — ровно 3 базовых режима (`low`, `balanced`, `performance`), синхронных во всех точках входа: **`Fn+Q`**, **`SUPER + SHIFT + P`**, **панель/виджет Noctalia**, **`tlpctl`**, **CLI** и авто-переключение **`AC / USB-C PD ↔ BAT`**.
+1. **Верхнеуровневый режим (`loq-power mode`)** — ровно 3 базовых режима (`low`, `balanced`, `performance`), синхронных во всех точках входа: **`Fn+Q`**, **панель/виджет Noctalia**, **`tlpctl`**, **CLI** и авто-переключение **`AC / USB-C PD ↔ BAT`**.
 2. **Custom TDP / TGP (`loq-power tdp`)** — отдельный слой лимитов мощности поверх базового режима (переводит EC Lenovo в `custom`, сохраняет активный мод в `/run/loq-power/state.json`, запоминает последний выбранный пресет для `Fn+Q → custom` в `/var/lib/loq-power/config.json` и чисто сбрасывается при смене режима или питания).
 3. **Прямое управление по категориям** — подкоманды `ec`, `fan`, `cpu`, `gpu`, `ui`, `hw`, `battery` для точечных действий.
 4. **Фоновая гигиена железа (`loq-power watch` + хуки)** — `0 wakeups/s` в простое: `r8169 ASPM`, автосон `S70 BLADE`, авто-разжатие `scaling_max_freq`, `XHCI LTR`.
@@ -44,11 +44,13 @@ loq-power mode low|balanced|performance
 loq-power mode cycle                 # цикл low -> balanced -> performance
 
 # Custom TDP/TGP и Intel RAPL (без пароля через /etc/sudoers.d/loq-power)
-loq-power tdp list                   # список пресетов (отмечает [Fn+Q custom])
-loq-power tdp apply game-cool|max|cpu-max
+loq-power tdp list                   # список пресетов (встроенные + пользовательские, отмечает [Fn+Q custom])
+loq-power tdp apply <name>           # применить пресет (game-cool|max|cpu-max или свой)
 loq-power tdp stock                  # сбросить custom обратно в сток
-loq-power tdp default [game-cool|max|cpu-max]  # пресет для Fn+Q -> custom
-loq-power tdp set --pl1 60 --pl2 100 --cl 45 --cpu-temp 85 --gpu 95 --ppab 15 --gpu-temp 80
+loq-power tdp default [<name>]       # пресет для Fn+Q -> custom (включая пользовательские)
+loq-power tdp set --pl1 60 --pl2 100 --cl 45 --cpu-temp 88 --gpu 95 --ppab 15 --gpu-temp 80 [--powerd on|off] [--no-notify]
+loq-power tdp save <name> [--from-current] [--pl1 ...] [--cpu-temp ...] [--gpu ...] [--gpu-temp ...] [--powerd on|off] [--apply]
+loq-power tdp delete <name>          # удалить пользовательский пресет (или сбросить изменённый встроенный)
 loq-power tdp rapl 20 35             # ручной Intel RAPL (MSR + MMIO)
 
 # Управление по отдельным категориям
@@ -106,9 +108,10 @@ loq-power battery [status|conservation|full|fast]
   * [`system/etc/NetworkManager/dispatcher.d/99-loq-power`](../system/etc/NetworkManager/dispatcher.d/99-loq-power) (смена линка Ethernet → `hw r8169 -q`).
   * `/etc/sudoers.d/loq-power` (генерируется `install.sh --power` и проверяется `visudo -cf`; разрешает без пароля `tdp *`, `fan *`, `battery *`, `cpu *`, `gpu powerd *`, `ec *`).
 * Runtime-состояние и постоянный конфиг:
-  * `/run/loq-power/state.json` — текущий режим, активный TDP-пресет, снимок `saved_rapl` (`0644`, читается без `root` и из Noctalia).
-  * `/var/lib/loq-power/config.json` — постоянный выбор `fnq_custom_tdp` (переживает перезагрузку).
-* Хоткей Hyprland (`~/.config/hypr/config/binds.lua`): `SUPER + SHIFT + P` → `loq-power mode cycle` (наряду с `Fn+Q`; полезен на батарее, где EC блокирует красный `performance`).
+  * `/run/loq-power/state.json` — текущий режим, активный TDP-пресет, статус `nvidia-powerd`, снимок `saved_rapl` (`0644`, читается без `root` и из Noctalia).
+  * `/var/lib/loq-power/config.json` — постоянный выбор `fnq_custom_tdp` и пользовательские/отредактированные пресеты `custom_presets` (переживает перезагрузку).
+* Хоткей Hyprland (`~/.config/hypr/config/binds.lua`):
+  * `SUPER + SHIFT + P` → `noctalia msg panel-toggle local/loq-power:panel` (открыть/закрыть дашборд LOQ Power; переключение режимов — на `Fn+Q` и внутри панели).
 
 ---
 
@@ -140,10 +143,11 @@ loq-power battery [status|conservation|full|fast]
      * Объединённый блок **CPU + RAM** (`46° · 9.4G`): ищет `coretemp` по `hwmon*/name` (никогда не читает `temp1_input` NVMe) + читает `/proc/meminfo` и дельту `/proc/stat` (0 форков, тик 4 с AC / 10 с BAT).
      * Tooltip: CPU %, CPU °C, Turbo, EPP, Intel RAPL, RAM GiB/%, Swap/zswap.
    * **`panel`** ([`panel.luau`](../user/local/share/noctalia-plugins/loq-power/panel.luau)):
-     * Выпадающая интерактивная панель-дашборд (`width = 460`, `height = "content"`, `max_height = 720`, `placement = "attached"`).
-     * **Оптимистичный UI (0 мс отклика):** при клике по любой кнопке (режимы, TDP, экран, заряд, кулеры) или получении `onIpc("set", ...)` от `Fn+Q`/хоткея активная кнопка подсвечивается мгновенно и удерживается до `onIpc("refresh")` (или откатывается при ошибке); временный статус выводится в шапке, чтобы высота панели не скакала при переключениях.
-     * Обновляется **только пока открыта** (`onOpen` → быстрый первый замер 400 мс, далее тик 3 с; `onClose` → `setUpdateInterval(0)`, 0 нагрузки в фоне), а опрос `nvidia-smi` на AC использует адаптивный backoff (3 с под нагрузкой / 12 с в простое, не мешая RTX 5060 уходить в `D3cold`).
-     * Содержит: кнопки 3 режимов (`Low`/`Balanced`/`Perf`), кнопки custom TDP (`game-cool`/`max`/`cpu-max`/`stock`) + текущие WMI-лимиты, карточку RTD3-safe телеметрии (CPU % + °C + Package Вт + RAPL, Intel iGPU % по `rc6_residency_ms` + частоты/`RC6` + GT/iGPU Вт + SLPC-профиль с автопоиском DRM `0x8086`, RTX 5060 `D3cold` или °C/%/Вт + шкала **VRAM**, живые обороты **кулеров** `lenovo_wmi_other`, шкала **RAM** + Swap), кнопки экрана (`Auto`/`60Hz`/`144Hz`), зарядки АКБ (`80% Eco`/`100% Full`) и кулеров (`Auto`/`2500`/`3500`/`4500`).
+     * Выпадающая интерактивная панель-дашборд (`width = 680`, `height = "content"`, `max_height = 640`, `placement = "attached"`, `keyboard_focus = "exclusive"`), компактная горизонтальная 2-колоночная раскладка с 3 вкладками и полной клавиатурной навигацией (`Tab`/`1–3` вкладки, `←↑↓→`/`hjkl` навигация и слайдеры, `Shift+←/→` шаг ±1, `Enter`/`Space` выбор, `Ctrl+S` сохранить пресет, `Ctrl+R` сброс в сток, `Esc` закрыть):
+       * **`Управление`:** компактная строка датчиков, плитки 3 базовых режимов (`Low`/`Balanced`/`Perf`), динамическая сетка custom TDP-пресетов (встроенные + сохранённые пользователем), активная плашка WMI-лимитов мощности и температуры (`CPU °C · GPU °C`), точный слайдер кулеров (шаг 100 RPM + `−`/`+` + `Auto`), переключатель экрана (`Auto`/`60Hz`/`144Hz`) и лимит заряда АКБ (`80% Eco`).
+       * **`Тюнинг`:** реал-тайм редактирование всех WMI-лимитов (`CPU PL1/PL2/Cross-Load/Макс. темп.`, `GPU cTGP/Dynamic Boost/Макс. темп.`), тумблер `nvidia-powerd` и менеджер пользовательских пресетов (создание, обновление, сброс встроенных, удаление, привязка к `Fn+Q`).
+       * **`Монитор`:** 3 кольцевых индикатора, живой двухсерийный график и таблица RTD3-safe телеметрии (CPU/RAPL, WMI лимиты мощности и **WMI лимиты температуры**, Intel iGPU, RTX 5060 `D3cold`/NVML/VRAM, кулеры, RAM/Swap, питание).
+     * **Оптимистичный UI (0 мс отклика)** и **0 пробуждений в фоне** (`onOpen` → быстрый первый замер 400 мс, далее тик 3 с; `onClose` → тики остановлены).
 2. **`local/smart-gpu`** v3 (`plugin_api = 42`, [`widget.luau`](../user/local/share/noctalia-plugins/smart-gpu/widget.luau)):
    * Автоматически находит DRM-карту Intel (`0x8086`) и считает загрузку iGPU `%` по дельте `rc6_residency_ms` + `/proc/uptime` (0 форков).
    * В `D3cold` — компактная приглушённая иконка `gpu-usage` без текста (0 перерисовок бара), в tooltip — **живые `%` и частоты/RC6 встройки Intel UHD** + статус `RTX 5060: D3cold (спит, ~0 Вт)`.

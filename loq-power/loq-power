@@ -197,24 +197,31 @@ FAN_MAX_SAFE_RPM = 6000
 
 TDP_PRESETS: dict[str, dict[str, Any]] = {
     "game-cool": {
-        "desc": "Игры без перегрева CPU (CPU 55/85W, CL 45W | GPU 95+15W | powerd ON)",
+        "desc": "Игры без перегрева CPU (CPU 55/85W, CL 45W, τ56s, 97°C | GPU 95+15W, 87°C | powerd ON)",
         "base_mode": "performance",
-        "wmi": {"pl1": 55, "pl2": 85, "cl": 45, "gpu": 95, "ppab": 15},
+        "wmi": {"pl1": 55, "pl2": 85, "cl": 45, "tau": 56, "cpu_temp": 97, "gpu": 95, "ppab": 15, "gpu_temp": 87},
         "powerd": True,
     },
     "max": {
-        "desc": "Максимум CPU+GPU (CPU 85/157W, CL 65W | GPU 100+15W | powerd ON)",
+        "desc": "Максимум CPU+GPU (CPU 85/157W, CL 65W, τ56s, 97°C | GPU 100+15W, 87°C | powerd ON)",
         "base_mode": "performance",
-        "wmi": {"pl1": 85, "pl2": 157, "cl": 65, "gpu": 100, "ppab": 15},
+        "wmi": {"pl1": 85, "pl2": 157, "cl": 65, "tau": 56, "cpu_temp": 97, "gpu": 100, "ppab": 15, "gpu_temp": 87},
         "powerd": True,
     },
     "cpu-max": {
-        "desc": "Максимум CPU без dGPU (CPU 85/145W, CL 70W | GPU 50+10W | powerd OFF)",
+        "desc": "Максимум CPU без dGPU (CPU 85/145W, CL 70W, τ56s, 97°C | GPU 50+10W, 87°C | powerd OFF)",
         "base_mode": "performance",
-        "wmi": {"pl1": 85, "pl2": 145, "cl": 70, "gpu": 50, "ppab": 10},
+        "wmi": {"pl1": 85, "pl2": 145, "cl": 70, "tau": 56, "cpu_temp": 97, "gpu": 50, "ppab": 10, "gpu_temp": 87},
         "powerd": False,
     },
 }
+
+PRESET_WMI_KEYS = ("pl1", "pl2", "cl", "tau", "cpu_temp", "gpu", "ppab", "gpu_temp")
+PRESET_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,19}$")
+RESERVED_PRESET_NAMES = frozenset({
+    "stock", "custom", "low", "balanced", "performance",
+    "auto", "default", "list", "apply", "set", "save", "delete", "rapl",
+})
 
 
 # ---------------------------------------------------------------------------
@@ -395,15 +402,89 @@ def save_config(cfg: dict[str, Any]) -> None:
         pass
 
 
+def format_preset_desc(wmi: dict[str, int], powerd: bool) -> str:
+    pl1 = wmi.get("pl1", "?")
+    pl2 = wmi.get("pl2", "?")
+    cl = wmi.get("cl", "?")
+    tau = wmi.get("tau")
+    ct = wmi.get("cpu_temp")
+    gpu = wmi.get("gpu", "?")
+    ppab = wmi.get("ppab")
+    gt = wmi.get("gpu_temp")
+    cpu_extra = ""
+    if tau is not None:
+        cpu_extra += f", τ{tau}s"
+    if ct is not None:
+        cpu_extra += f", {ct}°C"
+    cpu_part = f"CPU {pl1}/{pl2}W, CL {cl}W{cpu_extra}"
+    gpu_w = f"{gpu}+{ppab}W" if ppab is not None else f"{gpu}W"
+    gpu_part = f"GPU {gpu_w}" + (f", {gt}°C" if gt is not None else "")
+    return f"{cpu_part} | {gpu_part} | powerd {'ON' if powerd else 'OFF'}"
+
+
+def validate_preset_name(raw: str) -> str:
+    name = raw.strip().lower()
+    if not name or not PRESET_NAME_RE.match(name):
+        sys.exit("Error: preset name must match ^[a-z0-9][a-z0-9_-]{0,19}$ (e.g. silent-game, render_90)")
+    if name in RESERVED_PRESET_NAMES:
+        sys.exit(f"Error: '{name}' is a reserved name; choose another preset name.")
+    return name
+
+
+def get_all_tdp_presets() -> dict[str, dict[str, Any]]:
+    """Merge built-in TDP presets with user-created / overridden presets from config.json."""
+    presets: dict[str, dict[str, Any]] = {}
+    for name, base in TDP_PRESETS.items():
+        presets[name] = {
+            "desc": str(base["desc"]),
+            "base_mode": str(base["base_mode"]),
+            "wmi": dict(base["wmi"]),
+            "powerd": bool(base.get("powerd", False)),
+            "builtin": True,
+            "overridden": False,
+        }
+    raw_custom = load_config().get("custom_presets")
+    if isinstance(raw_custom, dict):
+        for name, entry in sorted(raw_custom.items()):
+            if not isinstance(name, str) or not PRESET_NAME_RE.match(name) or name in RESERVED_PRESET_NAMES:
+                continue
+            if not isinstance(entry, dict):
+                continue
+            raw_wmi = entry.get("wmi")
+            if not isinstance(raw_wmi, dict):
+                continue
+            clean_wmi: dict[str, int] = {}
+            for k, v in raw_wmi.items():
+                if k in ATTR_MAP and isinstance(v, (int, float)) and not isinstance(v, bool):
+                    clean_wmi[k] = int(v)
+            if not clean_wmi:
+                continue
+            is_builtin = name in TDP_PRESETS
+            powerd = bool(entry.get("powerd", clean_wmi.get("gpu", 0) > 45))
+            base_mode = str(entry.get("base_mode", "performance"))
+            if base_mode not in MODE_ORDER:
+                base_mode = "performance"
+            desc = str(entry.get("desc") or format_preset_desc(clean_wmi, powerd))
+            presets[name] = {
+                "desc": desc,
+                "base_mode": base_mode,
+                "wmi": clean_wmi,
+                "powerd": powerd,
+                "builtin": is_builtin,
+                "overridden": is_builtin,
+            }
+    return presets
+
+
 def get_last_tdp_preset() -> str:
     name = load_config().get("fnq_custom_tdp")
-    if isinstance(name, str) and name in TDP_PRESETS:
+    if isinstance(name, str) and name in get_all_tdp_presets():
         return name
     return DEFAULT_FNQ_TDP
 
 
 def set_last_tdp_preset(name: str) -> None:
-    if name not in TDP_PRESETS:
+    if name not in get_all_tdp_presets():
         return
     cfg = load_config()
     cfg["fnq_custom_tdp"] = name
@@ -697,7 +778,7 @@ def push_noctalia_mode_and_osd(
 ) -> None:
     """Push optimistic bar badge + panel state + center OSD in a single non-blocking user-session IPC call."""
     if shutil.which("noctalia"):
-        glyph = OSD_ICONS.get(kind, "bolt")
+        glyph = OSD_ICONS.get(kind, "adjustments" if kind not in MODE_ORDER else "bolt")
         q = shlex.quote(target)
         cmd_str = (
             f"noctalia msg plugin local/loq-power:status all set {q} >/dev/null 2>&1; "
@@ -729,7 +810,7 @@ def push_noctalia_refresh() -> None:
 def show_power_osd(kind: str, label: str, fallback_body: str = "", fallback_icon: str = "preferences-system-power") -> None:
     """Display native Noctalia center OSD (falls back to notify-send if Noctalia is unavailable)."""
     if shutil.which("noctalia"):
-        glyph = OSD_ICONS.get(kind, "bolt")
+        glyph = OSD_ICONS.get(kind, "adjustments" if kind not in MODE_ORDER else "bolt")
         if _run_in_user_sessions(["noctalia", "msg", "osd-show", glyph, label], timeout_s=1.2):
             return
     if shutil.which("notify-send"):
@@ -1425,20 +1506,26 @@ def set_nvidia_powerd(enable: bool, quiet: bool = False, allow_on_battery: bool 
         if state != "active":
             res = run_cmd(["systemctl", "start", NVIDIA_POWERD_SERVICE], timeout=10.0)
             if res.returncode == 0:
+                update_state(powerd=True)
                 if not quiet:
                     print("[OK] nvidia-powerd.service -> started (GPU cTGP > 45 W unlocked)")
             elif not quiet:
                 print(f"[WARN] Failed to start {NVIDIA_POWERD_SERVICE}: {res.stderr.strip()}", file=sys.stderr)
-        elif not quiet:
-            print("[OK] nvidia-powerd.service already active (GPU cTGP > 45 W unlocked)")
+        else:
+            update_state(powerd=True)
+            if not quiet:
+                print("[OK] nvidia-powerd.service already active (GPU cTGP > 45 W unlocked)")
     else:
         if state == "active":
             res = run_cmd(["systemctl", "stop", NVIDIA_POWERD_SERVICE], timeout=10.0)
             if res.returncode == 0:
+                update_state(powerd=False)
                 if not quiet:
                     print("[OK] nvidia-powerd.service -> stopped (0% background CPU)")
             elif not quiet:
                 print(f"[WARN] Failed to stop {NVIDIA_POWERD_SERVICE}: {res.stderr.strip()}", file=sys.stderr)
+        else:
+            update_state(powerd=False)
 
 
 def find_platform_profile_dir() -> Path | None:
@@ -1472,6 +1559,38 @@ def set_ec_profile(profile_name: str, quiet: bool = False) -> None:
     write_text(pdir / "profile", profile_name)
     if not quiet:
         print(f"[OK] Lenovo EC profile ({read_text(pdir / 'name')}) -> {profile_name}")
+
+
+def read_current_wmi_values() -> dict[str, int]:
+    """Read current live WMI values (falling back to default_value) for preset-managed keys."""
+    vals: dict[str, int] = {}
+    if not WMI_OTHER_DIR.is_dir():
+        return vals
+    for key in PRESET_WMI_KEYS:
+        attr_name, _ = ATTR_MAP[key]
+        info = get_wmi_attr_info(attr_name)
+        if not info["exists"]:
+            continue
+        raw = str(info["cur"])
+        if not raw.lstrip("-").isdigit():
+            raw = str(info["def"])
+        if raw.lstrip("-").isdigit():
+            vals[key] = int(raw)
+    return vals
+
+
+def validate_wmi_values(values: dict[str, int]) -> None:
+    if not WMI_OTHER_DIR.is_dir():
+        return
+    for key, val in values.items():
+        attr_name, _ = ATTR_MAP[key]
+        info = get_wmi_attr_info(attr_name)
+        if not info["exists"]:
+            continue
+        min_v = int(str(info["min"]))
+        max_v = int(str(info["max"]))
+        if not (min_v <= val <= max_v):
+            sys.exit(f"Error: {key} ({attr_name})={val} out of range [{min_v}..{max_v}]")
 
 
 def set_wmi_values(values: dict[str, int], quiet: bool = False) -> None:
@@ -1849,10 +1968,22 @@ def cmd_tdp_apply(
     from_fnq: bool = False,
     sleep_s70: bool = False,
 ) -> None:
-    cfg = TDP_PRESETS[preset_name]
+    presets = get_all_tdp_presets()
+    if preset_name not in presets:
+        sys.exit(f"Error: unknown TDP preset '{preset_name}'. Available: {', '.join(presets.keys())}")
+    cfg = presets[preset_name]
     base_mode = str(cfg["base_mode"])
     tlp_target = MODE_TO_TLP[base_mode]
     on_ac = is_on_ac()
+
+    wmi_vals = dict(cfg["wmi"])
+    # Ensure thermal limits & PL1 tau window are always written explicitly so manual edits don't stick
+    for tkey in ("tau", "cpu_temp", "gpu_temp"):
+        if tkey not in wmi_vals:
+            attr_name, _ = ATTR_MAP[tkey]
+            info = get_wmi_attr_info(attr_name)
+            if info["exists"] and str(info["def"]).isdigit():
+                wmi_vals[tkey] = int(str(info["def"]))
 
     if not on_ac:
         print("[WARN] Running on battery: WMI AC TDP presets are designed for AC power (nvidia-powerd stays OFF).", file=sys.stderr)
@@ -1878,7 +2009,7 @@ def cmd_tdp_apply(
         # so the LED goes straight to purple without a red performance flash).
         update_state(mode=base_mode, tdp=preset_name, tdp_desc=cfg["desc"], rapl_override=None)
         set_ec_profile("custom")
-        set_wmi_values(cfg["wmi"])
+        set_wmi_values(wmi_vals)
 
         set_tlp_profile(tlp_target, wait_settle=True)
 
@@ -1894,7 +2025,7 @@ def cmd_tdp_apply(
         pdir = find_platform_profile_dir()
         if pdir and read_text(pdir / "profile") != "custom":
             set_ec_profile("custom")
-            set_wmi_values(cfg["wmi"])
+            set_wmi_values(wmi_vals)
 
         set_nvidia_powerd(bool(cfg.get("powerd", False)))
         # Keep only 'custom' in ec.echo so an immediate Fn+Q -> performance is never misclassified as an echo;
@@ -1902,6 +2033,150 @@ def cmd_tdp_apply(
         if need_tlp_switch:
             mark_watch_suppress(1.5, expected_ec=None, tlp_profile=tlp_target)
         mark_ec_echo("custom", 1.5, replace=True)
+    push_noctalia_refresh()
+
+
+def cmd_tdp_set(
+    vals: dict[str, int],
+    powerd: bool | None = None,
+    notify: bool = True,
+) -> None:
+    """Apply live manual Lenovo WMI limits (real-time tuning)."""
+    validate_wmi_values(vals)
+    cur_mode = read_current_mode()
+    lifting_from_low = (cur_mode == "low")
+    target_mode = "performance" if lifting_from_low else cur_mode
+    tlp_target = MODE_TO_TLP[target_mode]
+
+    with sync_lock():
+        if lifting_from_low:
+            mark_watch_suppress(6.0, expected_ec=None, tlp_profile=tlp_target)
+            mark_ec_echo("custom", 6.0, replace=False)
+        else:
+            mark_ec_echo("custom", 2.0, replace=True)
+
+        update_state(mode=target_mode, tdp="custom", tdp_desc="manual WMI limits", rapl_override=None)
+        set_ec_profile("custom")
+        set_wmi_values(vals)
+
+        if lifting_from_low:
+            set_tlp_profile(tlp_target, wait_settle=True)
+            set_cores_mode("all")
+            restore_rapl_if_clamped(target_mode)
+            apply_xhci_ltr("auto")
+            apply_r8169_aspm()
+            pdir = find_platform_profile_dir()
+            if pdir and read_text(pdir / "profile") != "custom":
+                set_ec_profile("custom")
+                set_wmi_values(vals)
+            mark_watch_suppress(1.5, expected_ec=None, tlp_profile=tlp_target)
+
+        if powerd is not None:
+            set_nvidia_powerd(powerd)
+        elif vals.get("gpu", 0) > 45 or "ppab" in vals:
+            set_nvidia_powerd(True)
+
+        mark_ec_echo("custom", 1.5, replace=True)
+
+    if notify:
+        push_noctalia_mode_and_osd("custom", "custom", "Custom TDP", "Manual WMI limits")
+    else:
+        push_noctalia_mode("custom")
+    push_noctalia_refresh()
+
+
+def cmd_tdp_save(
+    raw_name: str,
+    overrides: dict[str, int],
+    from_current: bool = False,
+    powerd: bool | None = None,
+    desc: str | None = None,
+    apply_now: bool = False,
+    notify: bool = True,
+) -> None:
+    """Create or update a custom TDP/TGP/thermal preset in /var/lib/loq-power/config.json."""
+    name = validate_preset_name(raw_name)
+    all_presets = get_all_tdp_presets()
+    existing = all_presets.get(name)
+
+    if from_current or existing is None:
+        wmi = read_current_wmi_values()
+        if existing and not from_current:
+            merged = dict(existing["wmi"])
+            merged.update(wmi)
+            wmi = merged
+    else:
+        wmi = dict(existing["wmi"])
+    wmi.update(overrides)
+
+    if not wmi:
+        sys.exit("Error: no WMI limits provided or readable from sysfs.")
+    if "pl1" in wmi and "pl2" in wmi and wmi["pl2"] < wmi["pl1"]:
+        wmi["pl2"] = wmi["pl1"]
+    validate_wmi_values(wmi)
+
+    if powerd is not None:
+        final_powerd = powerd
+    elif from_current or existing is None:
+        svc_active = get_service_state(NVIDIA_POWERD_SERVICE) == "active"
+        final_powerd = svc_active if svc_active else (wmi.get("gpu", 0) > 45)
+    else:
+        final_powerd = bool(existing.get("powerd", False))
+
+    final_desc = desc.strip() if desc and desc.strip() else format_preset_desc(wmi, final_powerd)
+
+    with sync_lock():
+        cfg = load_config()
+        custom_map = cfg.get("custom_presets")
+        if not isinstance(custom_map, dict):
+            custom_map = {}
+        custom_map[name] = {
+            "base_mode": "performance",
+            "wmi": wmi,
+            "powerd": final_powerd,
+            "desc": final_desc,
+        }
+        cfg["custom_presets"] = custom_map
+        save_config(cfg)
+
+    action = "Updated" if existing else "Saved"
+    print(f"[OK] {action} preset '{name}': {final_desc}")
+
+    if apply_now:
+        cmd_tdp_apply(name, notify=notify)
+    else:
+        push_noctalia_refresh()
+
+
+def cmd_tdp_delete(raw_name: str) -> None:
+    """Delete a user preset or restore an overridden built-in preset to defaults."""
+    name = raw_name.strip().lower()
+    with sync_lock():
+        cfg = load_config()
+        custom_map = cfg.get("custom_presets")
+        if not isinstance(custom_map, dict) or name not in custom_map:
+            if name in TDP_PRESETS:
+                sys.exit(f"Error: built-in preset '{name}' is already using stock defaults.")
+            sys.exit(f"Error: custom preset '{name}' not found.")
+
+        del custom_map[name]
+        if custom_map:
+            cfg["custom_presets"] = custom_map
+        else:
+            cfg.pop("custom_presets", None)
+
+        is_builtin = name in TDP_PRESETS
+        if not is_builtin:
+            if cfg.get("fnq_custom_tdp") == name:
+                cfg["fnq_custom_tdp"] = DEFAULT_FNQ_TDP
+            if load_state().get("tdp") == name:
+                update_state(tdp="custom", tdp_desc="manual WMI limits")
+        save_config(cfg)
+
+    if is_builtin:
+        print(f"[OK] Restored built-in preset '{name}' to defaults")
+    else:
+        print(f"[OK] Deleted custom preset '{name}'")
     push_noctalia_refresh()
 
 
@@ -2275,7 +2550,8 @@ def cmd_watch() -> None:
                                 tdp_preset = get_last_tdp_preset()
                                 print(f"[loq-power] Fn+Q / EC settled -> custom; applying last TDP preset '{tdp_preset}'...", flush=True)
                                 cmd_tdp_apply(tdp_preset, notify=True, from_fnq=True, sleep_s70=False)
-                                last_synced_tlp = MODE_TO_TLP[str(TDP_PRESETS[tdp_preset]["base_mode"])]
+                                all_p = get_all_tdp_presets()
+                                last_synced_tlp = MODE_TO_TLP[str(all_p.get(tdp_preset, TDP_PRESETS[DEFAULT_FNQ_TDP])["base_mode"])]
                                 last_synced_at = time.monotonic()
                             elif final_ec in EC_TO_MODE:
                                 mapped_mode = EC_TO_MODE[final_ec]
@@ -2671,25 +2947,44 @@ def build_parser() -> argparse.ArgumentParser:
     # 3. Custom TDP / TGP / RAPL
     p_tdp = sub.add_parser("tdp", help="Manage custom TDP/TGP WMI presets & Intel RAPL limits")
     tdp_sub = p_tdp.add_subparsers(dest="tdp_cmd")
-    tdp_sub.add_parser("list", help="List available custom TDP presets")
+    tdp_sub.add_parser("list", help="List available custom TDP presets (built-in + user-saved)")
     p_tdp_apply = tdp_sub.add_parser("apply", help="Apply a custom TDP/TGP preset (switches EC -> custom)")
-    p_tdp_apply.add_argument("name", choices=list(TDP_PRESETS.keys()))
+    p_tdp_apply.add_argument("name", help="Preset name (see 'loq-power tdp list')")
     p_tdp_apply.add_argument("--no-notify", action="store_true")
     p_tdp_stock = tdp_sub.add_parser("stock", help="Reset custom TDP back to stock EC profile of current mode")
     p_tdp_stock.add_argument("--no-notify", action="store_true")
     p_tdp_def = tdp_sub.add_parser("default", help="Get or set the preset auto-applied when Fn+Q enters custom")
-    p_tdp_def.add_argument("name", nargs="?", choices=list(TDP_PRESETS.keys()))
-    p_tdp_set = tdp_sub.add_parser("set", help="Set custom Lenovo WMI CPU/GPU TDP limits manually")
-    p_tdp_set.add_argument("--pl1", type=int, help="CPU sustained PL1 (50..85 W)")
-    p_tdp_set.add_argument("--pl2", type=int, help="CPU short-term PL2 (60..157 W)")
-    p_tdp_set.add_argument("--cl", type=int, help="CPU cross-loading limit w/ GPU (20..70 W)")
-    p_tdp_set.add_argument("--tau", type=int, help="CPU PL1 tau window (20..160 s)")
-    p_tdp_set.add_argument("--cpu-temp", dest="cpu_temp", type=int, help="CPU thermal throttling limit (85..100 °C)")
-    p_tdp_set.add_argument("--gpu", type=int, help="NVIDIA GPU cTGP base (45..100 W)")
-    p_tdp_set.add_argument("--ppab", type=int, help="NVIDIA GPU Dynamic Boost PPAB (10..15 W)")
-    p_tdp_set.add_argument("--gpu-temp", dest="gpu_temp", type=int, help="GPU thermal throttling limit (75..87 °C)")
-    p_tdp_set.add_argument("--gpu-cpu-boost", dest="gpu_cpu_boost", type=int, help="GPU->CPU boost (0..15 W)")
-    p_tdp_set.add_argument("--ac-offset", dest="ac_offset", type=int, help="GPU AC baseline offset (10..50 W)")
+    p_tdp_def.add_argument("name", nargs="?", help="Preset name (omit to print current default)")
+
+    def _add_wmi_limit_args(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--pl1", type=int, help="CPU sustained PL1 (50..85 W)")
+        p.add_argument("--pl2", type=int, help="CPU short-term PL2 (60..157 W)")
+        p.add_argument("--cl", type=int, help="CPU cross-loading limit w/ GPU (20..70 W)")
+        p.add_argument("--tau", type=int, help="CPU PL1 tau window (20..160 s)")
+        p.add_argument("--cpu-temp", dest="cpu_temp", type=int, help="CPU thermal throttling limit (85..100 °C)")
+        p.add_argument("--gpu", type=int, help="NVIDIA GPU cTGP base (45..100 W)")
+        p.add_argument("--ppab", type=int, help="NVIDIA GPU Dynamic Boost PPAB (10..15 W)")
+        p.add_argument("--gpu-temp", dest="gpu_temp", type=int, help="GPU thermal throttling limit (75..87 °C)")
+        p.add_argument("--gpu-cpu-boost", dest="gpu_cpu_boost", type=int, help="GPU->CPU boost (0..15 W)")
+        p.add_argument("--ac-offset", dest="ac_offset", type=int, help="GPU AC baseline offset (10..50 W)")
+
+    p_tdp_set = tdp_sub.add_parser("set", help="Set custom Lenovo WMI CPU/GPU TDP & thermal limits live")
+    _add_wmi_limit_args(p_tdp_set)
+    p_tdp_set.add_argument("--powerd", choices=["on", "off"], help="Optionally set nvidia-powerd on/off")
+    p_tdp_set.add_argument("--no-notify", action="store_true", help="Do not show center OSD (for live UI sliders)")
+
+    p_tdp_save = tdp_sub.add_parser("save", help="Create or update a custom TDP/TGP/thermal preset")
+    p_tdp_save.add_argument("name", help="Preset name (a-z, 0-9, '-', '_', max 20 chars)")
+    p_tdp_save.add_argument("--from-current", action="store_true", help="Capture current live WMI values as base")
+    _add_wmi_limit_args(p_tdp_save)
+    p_tdp_save.add_argument("--powerd", choices=["on", "off"], help="Set nvidia-powerd state for this preset")
+    p_tdp_save.add_argument("--desc", help="Optional human-readable description")
+    p_tdp_save.add_argument("--apply", action="store_true", help="Immediately apply preset after saving")
+    p_tdp_save.add_argument("--no-notify", action="store_true")
+
+    p_tdp_del = tdp_sub.add_parser("delete", help="Delete a user preset or reset an overridden built-in preset")
+    p_tdp_del.add_argument("name", help="Preset name to delete or restore")
+
     p_tdp_rapl = tdp_sub.add_parser("rapl", help="Set Intel RAPL CPU package PL1 [PL2] in Watts (MSR + MMIO)")
     p_tdp_rapl.add_argument("pl1", type=int, help="PL1 in Watts (10..125)")
     p_tdp_rapl.add_argument("pl2", type=int, nargs="?", help="Optional PL2 in Watts (pl1..165)")
@@ -2770,20 +3065,31 @@ def main() -> None:
         return
 
     if args.cmd == "tdp":
+        all_presets = get_all_tdp_presets()
         if not args.tdp_cmd or args.tdp_cmd == "list":
             fnq_def = get_last_tdp_preset()
             print("Custom TDP/TGP presets (`loq-power tdp apply <name>`):")
-            for name, cfg in TDP_PRESETS.items():
-                tag = "  [Fn+Q custom]" if name == fnq_def else ""
-                print(f"  {name:<12} : {cfg['desc']}{tag}")
+            for name, cfg in all_presets.items():
+                tags: list[str] = []
+                if cfg.get("overridden"):
+                    tags.append("edited")
+                elif not cfg.get("builtin"):
+                    tags.append("custom")
+                if name == fnq_def:
+                    tags.append("Fn+Q custom")
+                tag_str = f"  [{', '.join(tags)}]" if tags else ""
+                print(f"  {name:<14} : {cfg['desc']}{tag_str}")
             print("\nOther commands:")
             print("  stock          : Reset custom TDP back to stock EC profile of current mode")
             print("  default [name] : Show/set preset auto-applied on Fn+Q -> custom")
-            print("  set ...        : Set custom WMI limits manually (e.g. --pl1 60 --gpu 95 --ppab 15)")
+            print("  set ...        : Set custom WMI limits live (e.g. --pl1 60 --cpu-temp 88 --gpu 95)")
+            print("  save <name>... : Create/update a custom preset (--from-current, --apply)")
+            print("  delete <name>  : Delete a custom preset (or restore overridden built-in)")
             print("  rapl PL1 [PL2] : Set Intel RAPL package limits in Watts")
             return
         if args.tdp_cmd == "default" and not args.name:
-            print(f"Fn+Q custom preset : {get_last_tdp_preset()} ({TDP_PRESETS[get_last_tdp_preset()]['desc']})")
+            fnq_def = get_last_tdp_preset()
+            print(f"Fn+Q custom preset : {fnq_def} ({all_presets[fnq_def]['desc']})")
             return
         ensure_root()
         if args.tdp_cmd == "apply":
@@ -2791,22 +3097,31 @@ def main() -> None:
         elif args.tdp_cmd == "stock":
             cmd_tdp_stock(notify=not args.no_notify)
         elif args.tdp_cmd == "default":
+            if args.name not in all_presets:
+                sys.exit(f"Error: unknown preset '{args.name}'. Available: {', '.join(all_presets.keys())}")
             set_last_tdp_preset(args.name)
-            print(f"[OK] Fn+Q custom preset -> {args.name} ({TDP_PRESETS[args.name]['desc']})")
+            print(f"[OK] Fn+Q custom preset -> {args.name} ({all_presets[args.name]['desc']})")
             push_noctalia_refresh()
         elif args.tdp_cmd == "set":
             vals = {k: getattr(args, k) for k in ATTR_MAP if getattr(args, k) is not None}
-            if not vals:
-                sys.exit("Specify at least one limit, e.g.: loq-power tdp set --pl1 65 --pl2 110 --gpu 95 --ppab 15")
-            with sync_lock():
-                # Update state BEFORE switching EC -> custom so `watch` treats it as a self-echo
-                update_state(tdp="custom", tdp_desc="manual WMI limits")
-                mark_ec_echo("custom", 2.0, replace=True)
-                set_wmi_values(vals)
-                if vals.get("gpu", 0) > 45 or "ppab" in vals:
-                    set_nvidia_powerd(True)
-            push_noctalia_mode_and_osd("custom", "custom", "Custom TDP", "Manual WMI limits")
-            push_noctalia_refresh()
+            powerd_opt = None if args.powerd is None else (args.powerd == "on")
+            if not vals and powerd_opt is None:
+                sys.exit("Specify at least one limit, e.g.: loq-power tdp set --pl1 65 --pl2 110 --gpu 95 --ppab 15 --cpu-temp 88")
+            cmd_tdp_set(vals, powerd=powerd_opt, notify=not args.no_notify)
+        elif args.tdp_cmd == "save":
+            vals = {k: getattr(args, k) for k in ATTR_MAP if getattr(args, k) is not None}
+            powerd_opt = None if args.powerd is None else (args.powerd == "on")
+            cmd_tdp_save(
+                args.name,
+                overrides=vals,
+                from_current=args.from_current,
+                powerd=powerd_opt,
+                desc=args.desc,
+                apply_now=args.apply,
+                notify=not args.no_notify,
+            )
+        elif args.tdp_cmd == "delete":
+            cmd_tdp_delete(args.name)
         elif args.tdp_cmd == "rapl":
             with sync_lock():
                 set_rapl(args.pl1, args.pl2)
@@ -2866,6 +3181,7 @@ def main() -> None:
                 return
             ensure_root()
             set_nvidia_powerd(args.action == "on", allow_on_battery=True)
+            push_noctalia_refresh()
         return
 
     if args.cmd == "hw":
