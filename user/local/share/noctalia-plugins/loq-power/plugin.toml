@@ -1,8 +1,8 @@
 id = "local/loq-power"
 name = "LOQ Power & TDP Control"
 description = "Unified mode (low/balanced/performance), custom TDP/TGP presets, CPU/RAM monitor, and RTD3-safe telemetry dashboard for Lenovo LOQ 15IRX10"
-version = "1.1.0"
-plugin_api = 42
+version = "2.0.0"
+plugin_api = 60
 author = "ilay034"
 
 [[widget]]
@@ -18,5 +18,5 @@ id = "panel"
 entry = "panel.luau"
 width = 460
 height = "content"
-max_height = 720
+max_height = 780
 placement = "attached"

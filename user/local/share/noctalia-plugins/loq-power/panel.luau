@@ -1,11 +1,16 @@
 --!nonstrict
--- LOQ Power & Telemetry Interactive Popup Panel for Noctalia
--- Updates ONLY while open (0 background wakeups when closed).
--- 100% RTD3-safe: never wakes RTX 5060 (D3cold) or S70 BLADE NVMe.
+-- LOQ Power & Telemetry Interactive Popup Panel for Noctalia (v2.0)
+-- Two-tab compact Quick-Settings design:
+--   - "Управление": compact live status strip, 2x3 profile tiles (Stock EC + Custom TDP),
+--                   precision 100 RPM fan slider + +/-100 debounced stepper + Auto,
+--                   display refresh selector, and 80% Eco battery conservation toggle.
+--   - "Монитор":    3 circular gauges (ui.ring), live dual-series history graph (ui.graph),
+--                   and full RTD3-safe hardware telemetry table (RAPL, WMI, iGPU, RTX 5060, fans, RAM/Swap).
+-- 0 background wakeups when closed; 100% RTD3-safe on battery (never wakes RTX 5060 or S70 NVMe).
 
 local STATE_FILE = "/run/loq-power/state.json"
 local CONFIG_FILE = "/var/lib/loq-power/config.json"
-local RUNTIME_DIR = "/run/user/1000" -- Noctalia Luau sandbox has no os.getenv; adjust if UID != 1000
+local RUNTIME_DIR = "/run/user/1000" -- Adjust if UID != 1000
 local RAPL_PL1 = "/sys/class/powercap/intel-rapl:0/constraint_0_power_limit_uw"
 local RAPL_PL2 = "/sys/class/powercap/intel-rapl:0/constraint_1_power_limit_uw"
 local RAPL_PKG_ENERGY = "/sys/class/powercap/intel-rapl:0/energy_uj"
@@ -22,28 +27,46 @@ local USBC_PATHS = {
 local DGPU_PCI = "/sys/bus/pci/devices/0000:01:00.0"
 local NO_TURBO = "/sys/devices/system/cpu/intel_pstate/no_turbo"
 
+local FAN_MIN_RPM = 1500
+local FAN_MAX_RPM = 6000
+local FAN_DEFAULT_STEP = 100
+local HIST_MAX_SAMPLES = 24
+local CARD_BORDER = "outline_variant/0.55"
+
+-- Runtime state
 local isOpen = false
 local coretempPath = nil
 local fanHwmonDir = nil
 local igpuDir = nil
 local ecProfilePath = nil
+
 local gpuPollInFlight = false
 local gpuStats = nil
 local gpuTick = 0
 local lastGpuPollTick = -10
-local gpuCooldownTicks = 4 -- adaptive backoff: 1 tick (~3s) under load, 4 ticks (~12s) idle for RTD3 D3cold
+local gpuCooldownTicks = 4
+
 local statusNote = nil
 local errorNote = nil
 local openTicks = 0
 local openSession = 0
 local nativeTicksWorking = false
 local cmdSeq = 0
+
+-- UI state
+local activeTab = "main" -- "main" | "monitor"
+local fanDraftRpm = nil
+local fanStepSeq = 0
+local lastFanInfo = nil
+
+-- Optimistic overrides (instant 0ms feedback while async backend syncs)
 local optMode = nil
 local optTdp = nil
 local optUi = nil
 local optBat = nil
 local optFan = nil
 
+-- Delta counters
 local prevCpuTotal = nil
 local prevCpuIdle = nil
 local lastCpuPct = nil
@@ -55,11 +78,32 @@ local prevIgpuUj = nil
 local lastPkgWatts = nil
 local lastIgpuWatts = nil
 
+-- Live graph history (collected ONLY while panel is open, cleared on close)
+local histCpuTemp = {}
+local histGpuTemp = {}
+local histCpuWatts = {}
+
+-- Helpers
 local function trim(s)
     if not s then
         return ""
     end
     return (s:gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+local function clamp(v, lo, hi)
+    if v < lo then
+        return lo
+    end
+    if v > hi then
+        return hi
+    end
+    return v
+end
+
+local function roundStep(v, step)
+    local st = (step and step > 0) and step or FAN_DEFAULT_STEP
+    return math.floor((v / st) + 0.5) * st
 end
 
 local function readSys(path)
@@ -160,6 +204,8 @@ local function readFanInfo(ec)
     local f2 = readNum(dir .. "/fan2_input")
     local t1 = readNum(dir .. "/fan1_target")
     local t2 = readNum(dir .. "/fan2_target")
+    local div1 = readNum(dir .. "/fan1_div")
+    local step = (div1 and div1 >= 50 and div1 <= 500) and math.floor(div1 + 0.5) or FAN_DEFAULT_STEP
     local writable = (t1 ~= nil) or (t2 ~= nil)
     local manualTarget = nil
     if writable and ec == "custom" and t1 and t1 > 0 and (not t2 or t2 > 0) then
@@ -170,6 +216,7 @@ local function readFanInfo(ec)
         f2 = f2,
         t1 = t1,
         t2 = t2,
+        step = step,
         writable = writable,
         manualTarget = manualTarget,
     }
@@ -196,6 +243,23 @@ local function readUptimeMs()
     return sec and (sec * 1000.0) or nil
 end
 
+local function pushHist(arr, val)
+    table.insert(arr, clamp(val, 0.0, 1.0))
+    if #arr > HIST_MAX_SAMPLES then
+        table.remove(arr, 1)
+    end
+end
+
+local function paddedHist(arr, fallback)
+    if #arr == 0 then
+        local v = clamp(fallback or 0.0, 0.0, 1.0)
+        return { v, v }
+    elseif #arr == 1 then
+        return { arr[1], arr[1] }
+    end
+    return arr
+end
+
 local function resetDeltas()
     prevCpuTotal = nil
     prevCpuIdle = nil
@@ -208,9 +272,12 @@ local function resetDeltas()
     lastPkgWatts = nil
     lastIgpuWatts = nil
     openTicks = 0
+    histCpuTemp = {}
+    histGpuTemp = {}
+    histCpuWatts = {}
 end
 
-local function sampleCounters()
+local function sampleCounters(recordHistory)
     -- CPU usage % from /proc/stat
     local statRaw = noctalia.readFile("/proc/stat") or ""
     local line = statRaw:match("^([^\n]+)")
@@ -230,7 +297,7 @@ local function sampleCounters()
                 local dTotal = total - prevCpuTotal
                 local dIdle = idleAll - prevCpuIdle
                 local busy = math.max(0, dTotal - dIdle)
-                lastCpuPct = math.floor(math.max(0, math.min(100, (busy / dTotal) * 100.0)) + 0.5)
+                lastCpuPct = math.floor(clamp((busy / dTotal) * 100.0, 0, 100) + 0.5)
             end
             prevCpuTotal = total
             prevCpuIdle = idleAll
@@ -251,7 +318,7 @@ local function sampleCounters()
                 local dRc6 = rc6 - prevRc6Ms
                 if dRc6 >= 0 then
                     local activeRatio = 1.0 - (dRc6 / dtMs)
-                    lastIgpuPct = math.floor(math.max(0.0, math.min(100.0, activeRatio * 100.0)) + 0.5)
+                    lastIgpuPct = math.floor(clamp(activeRatio * 100.0, 0.0, 100.0) + 0.5)
                 end
             end
             local dtSec = dtMs / 1000.0
@@ -294,6 +361,21 @@ local function sampleCounters()
     if igpuUj then
         prevIgpuUj = igpuUj
     end
+
+    if recordHistory then
+        local cpuT = readCpuTempC()
+        if cpuT then
+            pushHist(histCpuTemp, (cpuT - 25.0) / 75.0)
+        end
+        if lastPkgWatts then
+            pushHist(histCpuWatts, lastPkgWatts / 120.0)
+        end
+        if gpuStats and gpuStats.temp then
+            pushHist(histGpuTemp, (gpuStats.temp - 25.0) / 75.0)
+        elseif #histGpuTemp > 0 then
+            pushHist(histGpuTemp, 0.0)
+        end
+    end
 end
 
 local function readMemInfo()
@@ -310,7 +392,7 @@ local function readMemInfo()
     return {
         usedGib = usedKb / 1048576.0,
         totalGib = totalKb / 1048576.0,
-        ratio = math.min(1.0, math.max(0.0, usedKb / totalKb)),
+        ratio = clamp(usedKb / totalKb, 0.0, 1.0),
         swapUsedGib = swapUsedKb / 1048576.0,
         swapTotalGib = (swapTotKb or 0) / 1048576.0,
     }
@@ -372,9 +454,9 @@ local function pollNvidiaIfActiveOnAc(force)
                         vramTotal = tonumber(mt),
                     }
                     if util >= 5 or (watts and watts >= 20) then
-                        gpuCooldownTicks = 1 -- ~3s under load
+                        gpuCooldownTicks = 1
                     else
-                        gpuCooldownTicks = 4 -- ~12s idle window so RTX 5060 can enter D3cold
+                        gpuCooldownTicks = 4
                     end
                     if isOpen then
                         render()
@@ -437,7 +519,7 @@ local function runCmd(cmd, note, optPatch, keepUntilRefresh, scope)
     cmdSeq = cmdSeq + 1
     local mySeq = cmdSeq
     if optPatch then
-        setOptimistic(optPatch, keepUntilRefresh and 4500 or 2500)
+        setOptimistic(optPatch, keepUntilRefresh and 4500 or 2800)
     end
     statusNote = note
     errorNote = nil
@@ -471,15 +553,42 @@ local EC_TO_MODE = {
     ["max-power"] = "performance",
 }
 
-render = function()
-    if not isOpen then
-        return
+local function tempColor(t)
+    if not t then
+        return "on_surface_variant"
     end
+    if t >= 85 then
+        return "error"
+    end
+    if t >= 72 then
+        return "tertiary"
+    end
+    return "on_surface"
+end
 
+local function profileBadgeMeta(mode, tdp)
+    if tdp == "game-cool" then
+        return "game-cool", "device-gamepad-2", "tertiary"
+    elseif tdp == "max" then
+        return "max", "rocket", "error"
+    elseif tdp == "cpu-max" then
+        return "cpu-max", "cpu", "tertiary"
+    elseif tdp then
+        return "custom", "adjustments", "tertiary"
+    elseif mode == "low" then
+        return "Low", "leaf", "secondary"
+    elseif mode == "performance" then
+        return "Perf", "flame", "primary"
+    end
+    return "Balanced", "bolt", "primary"
+end
+
+local function readSnapshot()
     local acMains = readSys(ACAD_PATH) == "1"
     local acUsbc = isUsbcOnline()
     local onAc = acMains or acUsbc
-    local srcLabel = acMains and "AC (ACAD)" or (acUsbc and "USB-C PD" or "Батарея")
+    local srcShort = acMains and "AC" or (acUsbc and "USB-C" or "BAT")
+    local srcFull = acMains and "AC (ACAD)" or (acUsbc and "USB-C PD" or "Батарея")
 
     local stateRaw = noctalia.readFile(STATE_FILE) or ""
     local cfgRaw = noctalia.readFile(CONFIG_FILE) or ""
@@ -497,7 +606,6 @@ render = function()
     local tdp = (ec == "custom") and (jsonString(stateRaw, "tdp") or "custom") or nil
     local fnqTdp = jsonString(cfgRaw, "fnq_custom_tdp") or "game-cool"
 
-    -- Apply active optimistic overrides (instant 0ms highlight while async backend syncs)
     local nowMs = readUptimeMs() or 0
     if optMode then
         if nowMs < optMode.untilMs then
@@ -514,7 +622,7 @@ render = function()
         end
     end
 
-    -- CPU & RAPL
+    -- CPU & RAPL & WMI
     local cpuTemp = readCpuTempC()
     local turboOn = readSys(NO_TURBO) == "0"
     local pl1Uw = readNum(RAPL_PL1)
@@ -522,7 +630,7 @@ render = function()
     local raplStr = (pl1Uw and pl2Uw)
             and string.format("%d/%d W", math.floor(pl1Uw / 1000000 + 0.5), math.floor(pl2Uw / 1000000 + 0.5))
         or "N/A"
-    local wmiLine
+    local wmiStr
     if ec == "custom" then
         local wmiPl1 = readSys(WMI_DIR .. "/ppt_pl1_spl/current_value")
         local wmiPl2 = readSys(WMI_DIR .. "/ppt_pl2_sppt/current_value")
@@ -532,18 +640,18 @@ render = function()
         local gpuWmi = wmiPpab ~= ""
                 and string.format("%s+%sW", wmiGpu ~= "" and wmiGpu or "?", wmiPpab)
             or string.format("%sW", wmiGpu ~= "" and wmiGpu or "?")
-        wmiLine = string.format(
-            "WMI: CPU %s/%sW (CL %sW) · GPU %s",
+        wmiStr = string.format(
+            "CPU %s/%sW (CL %sW) · GPU %s",
             wmiPl1 ~= "" and wmiPl1 or "?",
             wmiPl2 ~= "" and wmiPl2 or "?",
             wmiCl ~= "" and wmiCl or "?",
             gpuWmi
         )
     else
-        wmiLine = string.format("WMI: стоковые лимиты EC (%s)", ec ~= "" and ec or "N/A")
+        wmiStr = string.format("Сток EC (%s)", ec ~= "" and ec or "N/A")
     end
 
-    -- GPU (iGPU + RTX 5060 RTD3-safe)
+    -- Intel iGPU
     local dir = findIgpuDir()
     local igpuAct = (dir ~= "") and readNum(dir .. "/gt_act_freq_mhz") or nil
     local igpuCur = (dir ~= "") and readNum(dir .. "/gt_cur_freq_mhz") or nil
@@ -560,47 +668,13 @@ render = function()
     else
         igpuFreqStr = "?/? MHz"
     end
-    local igpuLine = string.format(
-        "Intel iGPU: %s · %s%s%s",
-        lastIgpuPct and string.format("%d%%", lastIgpuPct) or "--%",
-        igpuFreqStr,
-        lastIgpuWatts and string.format(" · %.1f W", lastIgpuWatts) or "",
-        igpuProfile and (" · " .. igpuProfile) or ""
-    )
 
+    -- RTX 5060 (RTD3-safe)
     local dgpuRt = readSys(DGPU_PCI .. "/power/runtime_status")
     local dgpuState = readSys(DGPU_PCI .. "/power_state")
+    local dgpuActive = (dgpuRt ~= "suspended")
 
-    local gpuLine = ""
-    local vramBar = nil
-    if dgpuRt == "suspended" then
-        gpuLine = string.format("RTX 5060: %s (спит, ~0 Вт)", dgpuState ~= "" and dgpuState or "D3cold")
-    elseif not onAc then
-        gpuLine = string.format("RTX 5060: %s (активна на батарее, NVML off)", dgpuState ~= "" and dgpuState or "D0")
-    elseif gpuStats then
-        local wStr = gpuStats.watts and string.format("%.1f W", gpuStats.watts) or "N/A"
-        gpuLine = string.format("RTX 5060: %d°C · %d%% · %s", gpuStats.temp, gpuStats.util, wStr)
-        if gpuStats.vramUsed and gpuStats.vramTotal and gpuStats.vramTotal > 0 then
-            local ratio = math.min(1.0, math.max(0.0, gpuStats.vramUsed / gpuStats.vramTotal))
-            vramBar = ui.column({ gap = 4 }, {
-                ui.label({
-                    text = string.format(
-                        "VRAM: %.1f / %.1f GiB (%d%%)",
-                        gpuStats.vramUsed / 1024.0,
-                        gpuStats.vramTotal / 1024.0,
-                        math.floor(ratio * 100 + 0.5)
-                    ),
-                    fontSize = 12,
-                    color = "on_surface_variant",
-                }),
-                ui.progress({ progress = ratio, height = 6, radius = 3 }),
-            })
-        end
-    else
-        gpuLine = string.format("RTX 5060: %s (активна, опрос...)", dgpuState ~= "" and dgpuState or "D0")
-    end
-
-    -- RAM, Fans & Battery
+    -- Fans, RAM, Battery, UI
     local fanInfo = readFanInfo(ec)
     local mem = readMemInfo()
     local cap = readNum(BAT_DIR .. "/capacity")
@@ -634,243 +708,642 @@ render = function()
         end
     end
 
-    local batLine = string.format(
-        "%s · %s%s",
-        srcLabel,
-        cap and string.format("%d%%", math.floor(cap + 0.5)) or "--%",
-        (batWatts and batWatts > 0.05) and string.format(" · %.1f W (%s)", batWatts, batStatus) or (" · " .. batStatus)
-    )
+    lastFanInfo = fanInfo
 
-    local telemetryChildren = {
-        ui.label({
-            text = string.format(
-                "CPU: %s · %s%s · Turbo %s · RAPL %s",
-                lastCpuPct and string.format("%d%%", lastCpuPct) or "--%",
-                cpuTemp and (tostring(cpuTemp) .. "°C") or "N/A",
-                lastPkgWatts and string.format(" · %.1f W", lastPkgWatts) or "",
-                turboOn and "ON" or "OFF",
-                raplStr
-            ),
-            fontSize = 12,
-            color = "on_surface",
-        }),
-        ui.label({
-            text = igpuLine,
-            fontSize = 12,
-            color = "on_surface_variant",
-        }),
-        ui.label({
-            text = gpuLine,
-            fontSize = 12,
-            color = (dgpuRt == "suspended") and "on_surface_variant" or "primary",
-        }),
+    return {
+        onAc = onAc,
+        srcShort = srcShort,
+        srcFull = srcFull,
+        ec = ec,
+        mode = mode,
+        tdp = tdp,
+        fnqTdp = fnqTdp,
+        cpuTemp = cpuTemp,
+        cpuPct = lastCpuPct,
+        pkgWatts = lastPkgWatts,
+        turboOn = turboOn,
+        raplStr = raplStr,
+        wmiStr = wmiStr,
+        igpuPct = lastIgpuPct,
+        igpuWatts = lastIgpuWatts,
+        igpuFreqStr = igpuFreqStr,
+        igpuProfile = igpuProfile,
+        dgpuActive = dgpuActive,
+        dgpuState = dgpuState ~= "" and dgpuState or (dgpuActive and "D0" or "D3cold"),
+        gpu = gpuStats,
+        fanInfo = fanInfo,
+        mem = mem,
+        cap = cap,
+        batStatus = batStatus,
+        batWatts = batWatts,
+        isConservation = isConservation,
+        uiOv = uiOv,
     }
-    if vramBar then
-        table.insert(telemetryChildren, vramBar)
-    end
-    if fanInfo then
-        local f1Str = fanInfo.f1 and tostring(math.floor(fanInfo.f1 + 0.5)) or "?"
-        local f2Str = fanInfo.f2 and tostring(math.floor(fanInfo.f2 + 0.5)) or "?"
-        local modeStr
-        if not fanInfo.writable then
-            modeStr = "read-only"
-        elseif fanInfo.manualTarget == -1 then
-            modeStr = string.format("target %d/%d", fanInfo.t1 or 0, fanInfo.t2 or 0)
-        elseif fanInfo.manualTarget then
-            modeStr = string.format("target %d", fanInfo.manualTarget)
-        else
-            modeStr = "auto"
+end
+
+-- ============================================================================
+-- UI Building Blocks
+-- ============================================================================
+
+local function buildSegmentedRow(items, activeVal, compact, inRow)
+    local padV = compact and 5 or 7
+    local fontSz = compact and 11 or 12
+    local glyphSz = compact and 12 or 14
+    local segChildren = {}
+    for _, item in ipairs(items) do
+        local active = (item.value == activeVal)
+        local fg = active and "on_primary" or "on_surface_variant"
+        local inner = {}
+        if item.glyph then
+            table.insert(inner, ui.glyph({ name = item.glyph, color = fg, size = glyphSz }))
         end
         table.insert(
-            telemetryChildren,
+            inner,
             ui.label({
-                text = string.format("Кулеры: %s / %s RPM · %s", f1Str, f2Str, modeStr),
-                fontSize = 12,
-                color = fanInfo.manualTarget and "primary" or "on_surface_variant",
+                text = item.label,
+                fontSize = fontSz,
+                fontWeight = active and "bold" or "semibold",
+                color = fg,
             })
         )
+        local segProps = {
+            radius = 7,
+            paddingH = 6,
+            paddingV = padV,
+            gap = 5,
+            align = "center",
+            justify = "center",
+            flexGrow = 1,
+            onClick = item.onClick,
+        }
+        if active then
+            segProps.fill = "primary"
+        end
+        table.insert(segChildren, ui.row(segProps, inner))
     end
-    if mem then
-        table.insert(
-            telemetryChildren,
-            ui.column({ gap = 4 }, {
+    local trackProps = {
+        fill = "surface_container_low",
+        border = "outline_variant/0.45",
+        borderWidth = 1,
+        radius = 10,
+        padding = 3,
+        gap = 3,
+    }
+    if inRow then
+        trackProps.flexGrow = 1
+    end
+    return ui.row(trackProps, segChildren)
+end
+
+local function buildHeader(s)
+    local badgeText, badgeGlyph, badgeColor = profileBadgeMeta(s.mode, s.tdp)
+    local capStr = s.cap and string.format("%d%%", math.floor(s.cap + 0.5)) or "--%"
+    local batPillText = (s.batWatts and s.batWatts > 0.15)
+            and string.format("%s · %s · %.1fW", s.srcShort, capStr, s.batWatts)
+        or string.format("%s · %s", s.srcShort, capStr)
+
+    local subLine = statusNote
+        or string.format(
+            "EC: %s · %s",
+            s.ec ~= "" and s.ec or "N/A",
+            s.batStatus ~= "" and s.batStatus or s.srcFull
+        )
+
+    return ui.row({ justify = "space_between", align = "center", gap = 8 }, {
+        ui.row({ gap = 10, align = "center" }, {
+            ui.row({
+                fill = "primary/0.16",
+                radius = 10,
+                paddingH = 8,
+                paddingV = 8,
+                align = "center",
+                justify = "center",
+            }, {
+                ui.glyph({ name = badgeGlyph, color = badgeColor, size = 18 }),
+            }),
+            ui.column({ gap = 2 }, {
+                ui.row({ gap = 6, align = "center" }, {
+                    ui.label({ text = "LOQ 15IRX10", fontSize = 15, fontWeight = "bold", color = "on_surface" }),
+                    ui.row({
+                        fill = "surface_container_high",
+                        radius = 999,
+                        paddingH = 7,
+                        paddingV = 2,
+                        align = "center",
+                    }, {
+                        ui.label({ text = badgeText, fontSize = 10, fontWeight = "semibold", color = badgeColor }),
+                    }),
+                }),
                 ui.label({
-                    text = string.format(
-                        "RAM: %.1f / %.1f GiB (%d%%)  ·  Swap: %.1f GiB",
-                        mem.usedGib,
-                        mem.totalGib,
-                        math.floor(mem.ratio * 100 + 0.5),
-                        mem.swapUsedGib
-                    ),
-                    fontSize = 12,
+                    text = subLine,
+                    fontSize = 11,
+                    color = statusNote and "tertiary" or "on_surface_variant",
+                }),
+            }),
+        }),
+        ui.row({
+            fill = "surface_container",
+            border = CARD_BORDER,
+            borderWidth = 1,
+            radius = 999,
+            paddingH = 9,
+            paddingV = 5,
+            gap = 5,
+            align = "center",
+        }, {
+            ui.glyph({
+                name = s.onAc and "bolt" or "battery",
+                color = s.onAc and "primary" or "tertiary",
+                size = 13,
+            }),
+            ui.label({ text = batPillText, fontSize = 11, fontWeight = "semibold", color = "on_surface" }),
+        }),
+    })
+end
+
+local function buildProfileTile(glyph, title, sub, active, onClickFn)
+    local fg = active and "on_primary" or "on_surface"
+    local subFg = active and "on_primary" or "on_surface_variant"
+    return ui.column({
+        fill = active and "primary" or "surface_container",
+        border = active and "primary" or CARD_BORDER,
+        borderWidth = 1,
+        radius = 12,
+        paddingH = 10,
+        paddingV = 9,
+        gap = 4,
+        flexGrow = 1,
+        onClick = onClickFn,
+    }, {
+        ui.row({ gap = 6, align = "center" }, {
+            ui.glyph({ name = glyph, color = fg, size = 15 }),
+            ui.label({ text = title, fontSize = 12, fontWeight = "bold", color = fg }),
+        }),
+        ui.label({ text = sub, fontSize = 10, color = subFg }),
+    })
+end
+
+local function buildTilesGrid(s)
+    return ui.column({ gap = 8 }, {
+        ui.row({ gap = 8 }, {
+            buildProfileTile("leaf", "Low", "12/20W · E-cores", (s.mode == "low" and not s.tdp), "onModeLow"),
+            buildProfileTile("bolt", "Balanced", "Сток EC · 144Hz", (s.mode == "balanced" and not s.tdp), "onModeBalanced"),
+            buildProfileTile("flame", "Perf", "Турбо · powerd", (s.mode == "performance" and not s.tdp), "onModePerf"),
+        }),
+        ui.row({ gap = 8 }, {
+            buildProfileTile("device-gamepad-2", "Game-Cool", "55/85W · 95+15W", (s.tdp == "game-cool"), "onTdpGameCool"),
+            buildProfileTile("rocket", "Max", "85/157W · 100+15", (s.tdp == "max"), "onTdpMax"),
+            buildProfileTile("cpu", "CPU-Max", "85/145W · GPU 60", (s.tdp == "cpu-max"), "onTdpCpuMax"),
+        }),
+    })
+end
+
+local function effectiveFanRpm(fanInfo)
+    local step = (fanInfo and fanInfo.step) or FAN_DEFAULT_STEP
+    if fanDraftRpm ~= nil then
+        return clamp(roundStep(fanDraftRpm, step), FAN_MIN_RPM, FAN_MAX_RPM)
+    end
+    if fanInfo and fanInfo.manualTarget and fanInfo.manualTarget > 0 then
+        return clamp(roundStep(fanInfo.manualTarget, step), FAN_MIN_RPM, FAN_MAX_RPM)
+    end
+    if fanInfo and fanInfo.f1 and fanInfo.f1 >= FAN_MIN_RPM then
+        return clamp(roundStep(fanInfo.f1, step), FAN_MIN_RPM, FAN_MAX_RPM)
+    end
+    return 2500
+end
+
+local function buildFanCard(s)
+    local fi = s.fanInfo
+    if not fi then
+        return nil
+    end
+
+    local f1Str = fi.f1 and tostring(math.floor(fi.f1 + 0.5)) or "?"
+    local f2Str = fi.f2 and tostring(math.floor(fi.f2 + 0.5)) or "?"
+    local isManual = (fanDraftRpm ~= nil) or (fi.manualTarget ~= nil)
+    local sliderVal = effectiveFanRpm(fi)
+
+    local targetLabel
+    local targetColor = "on_surface_variant"
+    if fanDraftRpm ~= nil then
+        targetLabel = string.format("%d RPM*", sliderVal)
+        targetColor = "tertiary"
+    elseif fi.manualTarget == -1 then
+        targetLabel = string.format("%d/%d RPM", fi.t1 or 0, fi.t2 or 0)
+        targetColor = "primary"
+    elseif fi.manualTarget then
+        targetLabel = string.format("Цель %d", fi.manualTarget)
+        targetColor = "primary"
+    else
+        targetLabel = "Auto (EC)"
+    end
+
+    local children = {
+        ui.row({ justify = "space_between", align = "center", gap = 6 }, {
+            ui.row({ gap = 6, align = "center" }, {
+                ui.glyph({ name = "wind", color = isManual and "primary" or "on_surface_variant", size = 15 }),
+                ui.label({ text = "Кулеры", fontSize = 12, fontWeight = "bold", color = "on_surface" }),
+                ui.label({
+                    text = string.format("%s / %s RPM", f1Str, f2Str),
+                    fontSize = 11,
                     color = "on_surface_variant",
                 }),
-                ui.progress({ progress = mem.ratio, height = 6, radius = 3 }),
-            })
-        )
-    end
-
-    local rootChildren = {
-        -- Header
-        ui.row({ gap = 8, align = "center" }, {
-            ui.glyph({ name = "bolt", color = "primary", size = 18 }),
-            ui.column({ gap = 2 }, {
-                ui.row({ gap = 8, align = "center" }, {
-                    ui.label({ text = "Lenovo LOQ 15IRX10", fontSize = 15, fontWeight = "bold", color = "on_surface" }),
-                    statusNote and ui.label({ text = "· " .. statusNote, fontSize = 11, color = "tertiary" }) or nil,
-                }),
-                ui.label({ text = batLine, fontSize = 12, color = "on_surface_variant" }),
             }),
-        }),
-
-        ui.separator({ thickness = 1 }),
-
-        -- Section 1: Top-level Modes
-        ui.label({
-            text = string.format("Режим питания  (EC: %s)", ec ~= "" and ec or "N/A"),
-            fontSize = 12,
-            fontWeight = "bold",
-            color = "on_surface_variant",
-        }),
-        ui.row({ gap = 6 }, {
-            ui.button({
-                text = "Low",
-                glyph = "leaf",
-                variant = (mode == "low" and not tdp) and "primary" or "secondary",
-                onClick = "onModeLow",
-            }),
-            ui.button({
-                text = "Balanced",
-                glyph = "bolt",
-                variant = (mode == "balanced" and not tdp) and "primary" or "secondary",
-                onClick = "onModeBalanced",
-            }),
-            ui.button({
-                text = "Perf",
-                glyph = "flame",
-                variant = (mode == "performance" and not tdp) and "primary" or "secondary",
-                onClick = "onModePerf",
-            }),
-        }),
-
-        -- Section 2: Custom TDP/TGP Presets
-        ui.label({
-            text = string.format("Custom TDP / TGP  (Fn+Q custom → %s)", fnqTdp),
-            fontSize = 12,
-            fontWeight = "bold",
-            color = "on_surface_variant",
-        }),
-        ui.row({ gap = 6 }, {
-            ui.button({
-                text = "game-cool",
-                glyph = "device-gamepad-2",
-                variant = (tdp == "game-cool") and "primary" or "secondary",
-                onClick = "onTdpGameCool",
-            }),
-            ui.button({
-                text = "max",
-                glyph = "rocket",
-                variant = (tdp == "max") and "primary" or "secondary",
-                onClick = "onTdpMax",
-            }),
-            ui.button({
-                text = "cpu-max",
-                glyph = "cpu",
-                variant = (tdp == "cpu-max") and "primary" or "secondary",
-                onClick = "onTdpCpuMax",
-            }),
-            ui.button({
-                text = "stock",
-                variant = (not tdp) and "secondary" or "ghost",
-                onClick = "onTdpStock",
-            }),
-        }),
-        ui.label({
-            text = wmiLine,
-            fontSize = 11,
-            color = "on_surface_variant",
-        }),
-
-        ui.separator({ thickness = 1 }),
-
-        -- Section 3: Live Telemetry
-        ui.label({ text = "Телеметрия (RTD3-safe)", fontSize = 12, fontWeight = "bold", color = "on_surface_variant" }),
-        ui.column({ fill = "surface_container", radius = 10, padding = 8, gap = 4 }, telemetryChildren),
-
-        ui.separator({ thickness = 1 }),
-
-        -- Section 4: UI & Battery Quick Controls
-        ui.row({ gap = 6, align = "center" }, {
-            ui.label({ text = "Экран:", fontSize = 12, color = "on_surface_variant" }),
-            ui.button({
-                text = "Auto",
-                variant = (uiOv == "auto") and "primary" or "secondary",
-                onClick = "onUiAuto",
-            }),
-            ui.button({
-                text = "60Hz",
-                variant = (uiOv == "low") and "primary" or "secondary",
-                onClick = "onUiLow",
-            }),
-            ui.button({
-                text = "144Hz",
-                variant = (uiOv == "full") and "primary" or "secondary",
-                onClick = "onUiFull",
-            }),
-        }),
-        ui.row({ gap = 6, align = "center" }, {
-            ui.label({ text = "Заряд:", fontSize = 12, color = "on_surface_variant" }),
-            ui.button({
-                text = "80% Eco",
-                glyph = "battery-eco",
-                variant = isConservation and "primary" or "secondary",
-                onClick = "onBatEco",
-            }),
-            ui.button({
-                text = "100% Full",
-                glyph = "battery-charging",
-                variant = (not isConservation) and "primary" or "secondary",
-                onClick = "onBatFull",
+            ui.row({ gap = 6, align = "center" }, {
+                ui.label({ text = targetLabel, fontSize = 11, fontWeight = "semibold", color = targetColor }),
+                fi.writable
+                        and ui.button({
+                            text = "Auto",
+                            controlSize = "sm",
+                            variant = (not isManual) and "primary" or "secondary",
+                            onClick = "onFanAuto",
+                        })
+                    or ui.label({ text = "RO", fontSize = 10, color = "on_surface_variant" }),
             }),
         }),
     }
 
-    if fanInfo and fanInfo.writable then
-        local ft = fanInfo.manualTarget
+    if fi.writable then
         table.insert(
-            rootChildren,
+            children,
             ui.row({ gap = 6, align = "center" }, {
-                ui.label({ text = "Кулеры:", fontSize = 12, color = "on_surface_variant" }),
                 ui.button({
-                    text = "Auto",
-                    variant = (not ft) and "primary" or "secondary",
-                    onClick = "onFanAuto",
+                    text = "−",
+                    controlSize = "sm",
+                    variant = "secondary",
+                    onClick = "onFanStepDown",
+                }),
+                ui.slider({
+                    min = FAN_MIN_RPM,
+                    max = FAN_MAX_RPM,
+                    step = fi.step or FAN_DEFAULT_STEP,
+                    value = sliderVal,
+                    controlSize = "sm",
+                    flexGrow = 1,
+                    onChange = "onFanSliderChange",
+                    onDragEnd = "onFanSliderCommit",
                 }),
                 ui.button({
-                    text = "2500",
-                    variant = (ft == 2500) and "primary" or "secondary",
-                    onClick = "onFan2500",
-                }),
-                ui.button({
-                    text = "3500",
-                    variant = (ft == 3500) and "primary" or "secondary",
-                    onClick = "onFan3500",
-                }),
-                ui.button({
-                    text = "4500",
-                    variant = (ft == 4500) and "primary" or "secondary",
-                    onClick = "onFan4500",
+                    text = "+",
+                    controlSize = "sm",
+                    variant = "secondary",
+                    onClick = "onFanStepUp",
                 }),
             })
         )
+        table.insert(
+            children,
+            ui.row({ justify = "space_between", align = "center" }, {
+                ui.label({ text = tostring(FAN_MIN_RPM), fontSize = 10, color = "on_surface_variant" }),
+                ui.label({
+                    text = string.format("шаг %d RPM · клик или колесо", fi.step or FAN_DEFAULT_STEP),
+                    fontSize = 10,
+                    color = "on_surface_variant",
+                }),
+                ui.label({ text = tostring(FAN_MAX_RPM), fontSize = 10, color = "on_surface_variant" }),
+            })
+        )
+    end
+
+    return ui.column({
+        fill = "surface_container",
+        border = CARD_BORDER,
+        borderWidth = 1,
+        radius = 12,
+        paddingH = 12,
+        paddingV = 10,
+        gap = 7,
+    }, children)
+end
+
+local function buildSystemControlsCard(s)
+    return ui.column({
+        fill = "surface_container",
+        border = CARD_BORDER,
+        borderWidth = 1,
+        radius = 12,
+        paddingH = 12,
+        paddingV = 10,
+        gap = 9,
+    }, {
+        ui.row({ justify = "space_between", align = "center", gap = 10 }, {
+            ui.row({ gap = 6, align = "center" }, {
+                ui.glyph({ name = "device-desktop", color = "on_surface_variant", size = 15 }),
+                ui.label({ text = "Экран", fontSize = 12, fontWeight = "semibold", color = "on_surface" }),
+            }),
+            buildSegmentedRow({
+                { label = "Auto", value = "auto", onClick = "onUiAuto" },
+                { label = "60Hz", value = "low", onClick = "onUiLow" },
+                { label = "144Hz", value = "full", onClick = "onUiFull" },
+            }, s.uiOv, true, true),
+        }),
+        ui.separator({ thickness = 1 }),
+        ui.row({ justify = "space_between", align = "center", gap = 8 }, {
+            ui.row({ gap = 6, align = "center" }, {
+                ui.glyph({
+                    name = s.isConservation and "battery-eco" or "battery-charging",
+                    color = s.isConservation and "primary" or "on_surface_variant",
+                    size = 15,
+                }),
+                ui.column({ gap = 1 }, {
+                    ui.label({ text = "Лимит заряда 80%", fontSize = 12, fontWeight = "semibold", color = "on_surface" }),
+                    ui.label({
+                        text = s.isConservation and "Eco (Long Life активен)" or "Выкл · зарядка до 100%",
+                        fontSize = 10,
+                        color = "on_surface_variant",
+                    }),
+                }),
+            }),
+            ui.toggle({
+                checked = s.isConservation,
+                onChange = "onBatToggle",
+            }),
+        }),
+    })
+end
+
+local function buildKvRow(k, v, vColor)
+    return ui.row({ justify = "space_between", align = "center", gap = 8 }, {
+        ui.label({ text = k, fontSize = 11, color = "on_surface_variant" }),
+        ui.label({ text = v, fontSize = 11, fontWeight = "semibold", color = vColor or "on_surface" }),
+    })
+end
+
+local function buildRingMetric(title, valueText, subText, progress, fillColor)
+    return ui.column({
+        fill = "surface_container",
+        border = CARD_BORDER,
+        borderWidth = 1,
+        radius = 12,
+        paddingH = 10,
+        paddingV = 10,
+        gap = 6,
+        align = "center",
+        flexGrow = 1,
+    }, {
+        ui.label({ text = title, fontSize = 11, fontWeight = "bold", color = "on_surface_variant" }),
+        ui.ring({
+            progress = clamp(progress or 0.0, 0.0, 1.0),
+            fill = fillColor or "primary",
+            track = "surface_container_highest",
+            thickness = 5,
+            width = 50,
+            height = 50,
+        }),
+        ui.label({ text = valueText, fontSize = 14, fontWeight = "bold", color = "on_surface" }),
+        ui.label({ text = subText, fontSize = 10, color = "on_surface_variant" }),
+    })
+end
+
+local function buildMonitorTab(s)
+    local cpuRingProg = s.cpuTemp and clamp((s.cpuTemp - 25.0) / 75.0, 0.05, 1.0) or 0.0
+    local cpuVal = s.cpuTemp and (tostring(s.cpuTemp) .. "°C") or "--°"
+    local cpuSub = string.format(
+        "%s · %s",
+        s.cpuPct and (tostring(s.cpuPct) .. "%") or "--%",
+        s.pkgWatts and string.format("%.0fW", s.pkgWatts) or "--W"
+    )
+
+    local gpuRingProg = 0.0
+    local gpuVal = "D3cold"
+    local gpuSub = "~0 W"
+    local gpuRingColor = "on_surface_variant"
+    if s.dgpuActive and s.onAc and s.gpu then
+        gpuVal = string.format("%d°C", s.gpu.temp)
+        gpuRingColor = tempColor(s.gpu.temp) == "on_surface" and "tertiary" or tempColor(s.gpu.temp)
+        if s.gpu.vramUsed and s.gpu.vramTotal and s.gpu.vramTotal > 0 then
+            gpuRingProg = clamp(s.gpu.vramUsed / s.gpu.vramTotal, 0.05, 1.0)
+            gpuSub = string.format("VRAM %d%%", math.floor(gpuRingProg * 100 + 0.5))
+        else
+            gpuRingProg = clamp((s.gpu.temp - 25.0) / 70.0, 0.05, 1.0)
+            gpuSub = string.format("%d%% · %.0fW", s.gpu.util, s.gpu.watts or 0)
+        end
+    elseif s.dgpuActive and not s.onAc then
+        gpuVal = s.dgpuState
+        gpuSub = "NVML off"
+        gpuRingProg = 0.25
+        gpuRingColor = "tertiary"
+    end
+
+    local mem = s.mem
+    local ramProg = mem and mem.ratio or 0.0
+    local ramVal = mem and string.format("%d%%", math.floor(ramProg * 100 + 0.5)) or "--%"
+    local ramSub = mem and string.format("%.1f/%.0fG", mem.usedGib, mem.totalGib) or "--"
+
+    local ringsRow = ui.row({ gap = 8 }, {
+        buildRingMetric("CPU", cpuVal, cpuSub, cpuRingProg, tempColor(s.cpuTemp) == "on_surface" and "primary" or tempColor(s.cpuTemp)),
+        buildRingMetric("RTX 5060", gpuVal, gpuSub, gpuRingProg, gpuRingColor),
+        buildRingMetric("RAM", ramVal, ramSub, ramProg, ramProg >= 0.85 and "error" or "secondary"),
+    })
+
+    local hasGpuSeries = s.dgpuActive and s.onAc and s.gpu ~= nil
+    local g1 = paddedHist(histCpuTemp, cpuRingProg)
+    local g2
+    local g2Label
+    if hasGpuSeries then
+        local gCur = clamp((s.gpu.temp - 25.0) / 75.0, 0.0, 1.0)
+        g2 = paddedHist(histGpuTemp, gCur)
+        g2Label = "● GPU °C"
+    else
+        local wCur = s.pkgWatts and clamp(s.pkgWatts / 120.0, 0.0, 1.0) or 0.0
+        g2 = paddedHist(histCpuWatts, wCur)
+        g2Label = "● CPU Вт"
+    end
+
+    local graphCard = ui.column({
+        fill = "surface_container",
+        border = CARD_BORDER,
+        borderWidth = 1,
+        radius = 12,
+        paddingH = 12,
+        paddingV = 10,
+        gap = 6,
+    }, {
+        ui.row({ justify = "space_between", align = "center" }, {
+            ui.label({ text = "Динамика (пока открыто)", fontSize = 11, fontWeight = "bold", color = "on_surface_variant" }),
+            ui.row({ gap = 8, align = "center" }, {
+                ui.label({ text = "● CPU °C", fontSize = 10, fontWeight = "semibold", color = "primary" }),
+                ui.label({ text = g2Label, fontSize = 10, fontWeight = "semibold", color = "tertiary" }),
+            }),
+        }),
+        ui.graph({
+            values = g1,
+            values2 = g2,
+            color = "primary",
+            color2 = "tertiary",
+            lineWidth = 2,
+            fillOpacity = 0.16,
+            height = 68,
+        }),
+    })
+
+    local detailRows = {
+        buildKvRow(
+            "CPU",
+            string.format(
+                "%s · %s · %s · Turbo %s",
+                s.cpuPct and (tostring(s.cpuPct) .. "%") or "--%",
+                cpuVal,
+                s.pkgWatts and string.format("%.1f W", s.pkgWatts) or "-- W",
+                s.turboOn and "ON" or "OFF"
+            ),
+            tempColor(s.cpuTemp)
+        ),
+        buildKvRow("Intel RAPL", s.raplStr),
+        buildKvRow("WMI Лимиты", s.wmiStr, s.ec == "custom" and "primary" or "on_surface_variant"),
+        buildKvRow(
+            "Intel iGPU",
+            string.format(
+                "%s · %s%s%s",
+                s.igpuPct and (tostring(s.igpuPct) .. "%") or "--%",
+                s.igpuFreqStr,
+                s.igpuWatts and string.format(" · %.1fW", s.igpuWatts) or "",
+                s.igpuProfile and (" · " .. s.igpuProfile) or ""
+            ),
+            "on_surface_variant"
+        ),
+    }
+
+    if not s.dgpuActive then
+        table.insert(detailRows, buildKvRow("RTX 5060", s.dgpuState .. " (спит, ~0 Вт)", "on_surface_variant"))
+    elseif not s.onAc then
+        table.insert(detailRows, buildKvRow("RTX 5060", s.dgpuState .. " (батарея, NVML off)", "tertiary"))
+    elseif s.gpu then
+        table.insert(
+            detailRows,
+            buildKvRow(
+                "RTX 5060",
+                string.format(
+                    "%d°C · %d%% · %s",
+                    s.gpu.temp,
+                    s.gpu.util,
+                    s.gpu.watts and string.format("%.1f W", s.gpu.watts) or "N/A"
+                ),
+                tempColor(s.gpu.temp)
+            )
+        )
+        if s.gpu.vramUsed and s.gpu.vramTotal and s.gpu.vramTotal > 0 then
+            local vr = clamp(s.gpu.vramUsed / s.gpu.vramTotal, 0.0, 1.0)
+            table.insert(
+                detailRows,
+                buildKvRow(
+                    "VRAM",
+                    string.format("%.1f / %.1f GiB (%d%%)", s.gpu.vramUsed / 1024.0, s.gpu.vramTotal / 1024.0, math.floor(vr * 100 + 0.5)),
+                    vr >= 0.9 and "error" or "on_surface"
+                )
+            )
+            table.insert(detailRows, ui.progress({ progress = vr, height = 4, radius = 2 }))
+        end
+    else
+        table.insert(detailRows, buildKvRow("RTX 5060", s.dgpuState .. " (опрос...)", "on_surface_variant"))
+    end
+
+    if s.fanInfo then
+        local f1 = s.fanInfo.f1 and tostring(math.floor(s.fanInfo.f1 + 0.5)) or "?"
+        local f2 = s.fanInfo.f2 and tostring(math.floor(s.fanInfo.f2 + 0.5)) or "?"
+        local fMode = s.fanInfo.manualTarget
+                and (s.fanInfo.manualTarget == -1 and string.format("target %d/%d", s.fanInfo.t1 or 0, s.fanInfo.t2 or 0) or ("target " .. tostring(s.fanInfo.manualTarget)))
+            or "auto"
+        table.insert(detailRows, buildKvRow("Кулеры", string.format("%s / %s RPM · %s", f1, f2, fMode), s.fanInfo.manualTarget and "primary" or "on_surface"))
+    end
+
+    if mem then
+        table.insert(
+            detailRows,
+            buildKvRow(
+                "RAM / Swap",
+                string.format("%.1f / %.1f GiB (%d%%) · Swap %.1fG", mem.usedGib, mem.totalGib, math.floor(mem.ratio * 100 + 0.5), mem.swapUsedGib)
+            )
+        )
+        table.insert(detailRows, ui.progress({ progress = mem.ratio, height = 4, radius = 2 }))
+    end
+
+    local batDetail = string.format(
+        "%s · %s%s",
+        s.srcFull,
+        s.cap and string.format("%d%%", math.floor(s.cap + 0.5)) or "--%",
+        (s.batWatts and s.batWatts > 0.05) and string.format(" · %.1f W (%s)", s.batWatts, s.batStatus) or (" · " .. s.batStatus)
+    )
+    table.insert(detailRows, buildKvRow("Питание", batDetail, "on_surface_variant"))
+
+    local tableCard = ui.column({
+        fill = "surface_container",
+        border = CARD_BORDER,
+        borderWidth = 1,
+        radius = 12,
+        paddingH = 12,
+        paddingV = 10,
+        gap = 6,
+    }, detailRows)
+
+    return ui.column({ gap = 10 }, {
+        ringsRow,
+        graphCard,
+        tableCard,
+    })
+end
+
+-- ============================================================================
+-- Main Render
+-- ============================================================================
+
+render = function()
+    if not isOpen then
+        return
+    end
+    local s = readSnapshot()
+
+    local root = {
+        buildHeader(s),
+        buildSegmentedRow({
+            { label = "Управление", value = "main", glyph = "sliders", onClick = "onTabMain" },
+            { label = "Монитор", value = "monitor", glyph = "activity", onClick = "onTabMonitor" },
+        }, activeTab, true, false),
+    }
+
+    if activeTab == "monitor" then
+        table.insert(root, buildMonitorTab(s))
+    else
+        local cpuT = s.cpuTemp and (tostring(s.cpuTemp) .. "°") or "--°"
+        local gpuT = (s.dgpuActive and s.onAc and s.gpu) and (tostring(s.gpu.temp) .. "°") or (s.dgpuActive and s.dgpuState or "D3cold")
+        local ramP = s.mem and (tostring(math.floor(s.mem.ratio * 100 + 0.5)) .. "%") or "--%"
+        local fanR = (s.fanInfo and s.fanInfo.f1) and (tostring(math.floor(s.fanInfo.f1 + 0.5)) .. " RPM") or "-- RPM"
+        table.insert(
+            root,
+            ui.row({
+                fill = "surface_container_low",
+                border = CARD_BORDER,
+                borderWidth = 1,
+                radius = 10,
+                paddingH = 12,
+                paddingV = 7,
+                justify = "space_between",
+                align = "center",
+            }, {
+                ui.label({ text = "CPU " .. cpuT, fontSize = 11, fontWeight = "semibold", color = tempColor(s.cpuTemp) }),
+                ui.label({ text = "GPU " .. gpuT, fontSize = 11, fontWeight = "semibold", color = (s.gpu and tempColor(s.gpu.temp)) or "on_surface_variant" }),
+                ui.label({ text = "RAM " .. ramP, fontSize = 11, fontWeight = "semibold", color = "on_surface" }),
+                ui.label({ text = fanR, fontSize = 11, color = "on_surface_variant" }),
+            })
+        )
+        table.insert(root, buildTilesGrid(s))
+        local fanCard = buildFanCard(s)
+        if fanCard then
+            table.insert(root, fanCard)
+        end
+        table.insert(root, buildSystemControlsCard(s))
     end
 
     if errorNote then
-        table.insert(rootChildren, ui.label({ text = errorNote, fontSize = 11, color = "error" }))
+        table.insert(root, ui.label({ text = errorNote, fontSize = 11, color = "error" }))
     end
 
-    panel.render(ui.column({ gap = 6, padding = 12 }, rootChildren))
+    panel.render(ui.column({ gap = 10, padding = 14 }, root))
 end
+
+-- ============================================================================
+-- Lifecycle & Telemetry Ticks (0 wakeups when closed)
+-- ============================================================================
 
 local function setPanelTicks(enabled)
     if panel and panel.setWantsSecondTicks then
@@ -881,7 +1354,7 @@ local function setPanelTicks(enabled)
 end
 
 local function refreshTelemetryTick()
-    sampleCounters()
+    sampleCounters(true)
     gpuTick = gpuTick + 1
     pollNvidiaIfActiveOnAc(false)
     render()
@@ -893,7 +1366,7 @@ local function scheduleFallbackTick(sid, delaySec)
             return
         end
         refreshTelemetryTick()
-        scheduleFallbackTick(sid, "3")
+        scheduleFallbackTick(sid, isOnAc() and "3" or "4")
     end)
 end
 
@@ -903,22 +1376,22 @@ function onOpen()
     local sid = openSession
     statusNote = nil
     errorNote = nil
+    fanDraftRpm = nil
     gpuTick = 0
     lastGpuPollTick = -10
     gpuCooldownTicks = 4
     resetDeltas()
-    sampleCounters()
+    sampleCounters(true)
     setPanelTicks(true)
     pollNvidiaIfActiveOnAc(true)
     render()
-    -- Fast 400ms first delta sample (guarantees CPU %, iGPU % & RAPL W populate even if host
-    -- does not drive periodic update() ticks on [[panel]] entries; stops immediately on close).
     scheduleFallbackTick(sid, "0.4")
 end
 
 function onClose()
     isOpen = false
     openSession = openSession + 1
+    fanDraftRpm = nil
     setPanelTicks(false)
 end
 
@@ -928,8 +1401,8 @@ function update()
     end
     nativeTicksWorking = true
     openTicks = openTicks + 1
-    -- Render immediately on the first 1s tick, then throttle refreshes to every 3 seconds.
-    if openTicks > 1 and ((openTicks - 1) % 3 ~= 0) then
+    local stride = isOnAc() and 3 or 4
+    if openTicks > 1 and ((openTicks - 1) % stride ~= 0) then
         return
     end
     refreshTelemetryTick()
@@ -949,12 +1422,27 @@ function onIpc(event, payload)
     elseif event == "refresh" then
         clearOptimistic("mode")
         clearOptimistic("fan")
+        fanDraftRpm = nil
         statusNote = nil
         if isOpen then
             pollNvidiaIfActiveOnAc(false)
             render()
         end
     end
+end
+
+-- ============================================================================
+-- Control Callbacks
+-- ============================================================================
+
+function onTabMain()
+    activeTab = "main"
+    render()
+end
+
+function onTabMonitor()
+    activeTab = "monitor"
+    render()
 end
 
 function onModeLow()
@@ -981,12 +1469,8 @@ function onTdpCpuMax()
     runCmd("loq-power tdp apply cpu-max", "Применяю cpu-max...", { mode = "performance", tdp = "cpu-max" }, false, "mode")
 end
 
-function onTdpStock()
-    runCmd("loq-power tdp stock", "Сбрасываю на stock...", { clearTdp = true, clearFan = true }, false, "tdp")
-end
-
 function onUiAuto()
-    runCmd("loq-power ui auto", "Экран: auto...", { ui = "auto" }, false, "ui")
+    runCmd("loq-power ui auto", "Экран: Auto...", { ui = "auto" }, false, "ui")
 end
 
 function onUiLow()
@@ -997,26 +1481,77 @@ function onUiFull()
     runCmd("loq-power ui full", "Экран: 144Hz...", { ui = "full" }, false, "ui")
 end
 
-function onBatEco()
-    runCmd("loq-power battery conservation", "Заряд: ~80% Eco...", { batEco = true }, false, "bat")
+function onBatToggle(checked)
+    if checked then
+        runCmd("loq-power battery conservation", "Заряд: 80% Eco...", { batEco = true }, false, "bat")
+    else
+        runCmd("loq-power battery full", "Заряд: 100% Full...", { batEco = false }, false, "bat")
+    end
 end
 
-function onBatFull()
-    runCmd("loq-power battery full", "Заряд: 100% Full...", { batEco = false }, false, "bat")
+-- Fan 100 RPM Precision Controls
+local function commitFanRpm(rpm)
+    local step = (lastFanInfo and lastFanInfo.step) or FAN_DEFAULT_STEP
+    local target = clamp(roundStep(rpm, step), FAN_MIN_RPM, FAN_MAX_RPM)
+    fanDraftRpm = nil
+    runCmd(
+        "loq-power fan " .. tostring(target),
+        string.format("Кулеры: %d RPM...", target),
+        { fan = target },
+        false,
+        "fan"
+    )
 end
 
 function onFanAuto()
+    fanStepSeq = fanStepSeq + 1
+    fanDraftRpm = nil
     runCmd("loq-power fan auto", "Кулеры: Auto (EC)...", { clearFan = true }, false, "fan")
 end
 
-function onFan2500()
-    runCmd("loq-power fan 2500", "Кулеры: 2500 RPM...", { fan = 2500 }, false, "fan")
+function onFanSliderChange(val)
+    local num = tonumber(val)
+    if not num then
+        return
+    end
+    local step = (lastFanInfo and lastFanInfo.step) or FAN_DEFAULT_STEP
+    fanDraftRpm = clamp(roundStep(num, step), FAN_MIN_RPM, FAN_MAX_RPM)
+    render()
 end
 
-function onFan3500()
-    runCmd("loq-power fan 3500", "Кулеры: 3500 RPM...", { fan = 3500 }, false, "fan")
+function onFanSliderCommit(val)
+    fanStepSeq = fanStepSeq + 1
+    local num = tonumber(val) or fanDraftRpm
+    if not num then
+        return
+    end
+    commitFanRpm(num)
 end
 
-function onFan4500()
-    runCmd("loq-power fan 4500", "Кулеры: 4500 RPM...", { fan = 4500 }, false, "fan")
+local function stepFan(delta)
+    local step = (lastFanInfo and lastFanInfo.step) or FAN_DEFAULT_STEP
+    local base = effectiveFanRpm(lastFanInfo)
+    local nextRpm = clamp(roundStep(base + delta, step), FAN_MIN_RPM, FAN_MAX_RPM)
+    fanDraftRpm = nextRpm
+    fanStepSeq = fanStepSeq + 1
+    local myStep = fanStepSeq
+    local mySession = openSession
+    render()
+    -- 280ms debounce: rapid +/- taps show 0ms preview and execute loq-power fan only once
+    noctalia.runAsync("sleep 0.28", function()
+        if not isOpen or mySession ~= openSession or myStep ~= fanStepSeq then
+            return
+        end
+        commitFanRpm(nextRpm)
+    end)
+end
+
+function onFanStepDown()
+    local step = (lastFanInfo and lastFanInfo.step) or FAN_DEFAULT_STEP
+    stepFan(-step)
+end
+
+function onFanStepUp()
+    local step = (lastFanInfo and lastFanInfo.step) or FAN_DEFAULT_STEP
+    stepFan(step)
 end
