@@ -99,7 +99,7 @@ loq-power battery [status|conservation|full|fast]
 
 ### Карта файлов системы и установщика
 * Единый источник правды — каталоги `loq-power/`, `system/` и `user/`, а установку выполняет [`install.sh`](../install.sh) (`--all`, `--power`, `--kernel`, `--swap`, `--system`, `--user`):
-  * [`loq-power/loq-power`](../loq-power/loq-power) → `/usr/local/bin/loq-power`.
+  * [`loq-power/loq-power`](../loq-power/loq-power) → `/usr/local/bin/loq-power` (тонкий лаунчер `python3 -I`) + `loq-power/loq_power/*.py` → `/usr/local/lib/loq-power/loq_power/` (`constants`, `sysfs`, `state`, `notify`, `hw`, `cpu`, `platform`, `modes`, `watch`, `status`, `cli`).
   * [`system/etc/tlp.d/10-loq-15irx10.conf`](../system/etc/tlp.d/10-loq-15irx10.conf) → `/etc/tlp.d/10-loq-15irx10.conf`.
   * [`system/etc/systemd/system/nvidia-powerd.service.d/10-no-cpufreq-write.conf`](../system/etc/systemd/system/nvidia-powerd.service.d/10-no-cpufreq-write.conf) → `/etc/systemd/system/nvidia-powerd.service.d/10-no-cpufreq-write.conf`.
   * [`system/etc/systemd/system/loq-power.service`](../system/etc/systemd/system/loq-power.service) (`ExecStart=/usr/local/bin/loq-power watch`, `WantedBy=multi-user.target`).
@@ -133,7 +133,7 @@ loq-power battery [status|conservation|full|fast]
 
 Все плагины работают без пробуждения RTX 5060 из `D3cold` и без чтения NVMe `hwmon`, кэшируют состояние UI (минимум перерисовок для FBC/`PC8`) и открывают общую панель управления по ЛКМ:
 
-1. **`local/loq-power`** (`plugin_api = 42`, [`plugin.toml`](../user/local/share/noctalia-plugins/loq-power/plugin.toml)) — 3 entry-точки:
+1. **`local/loq-power`** (`plugin_api = 60`, [`plugin.toml`](../user/local/share/noctalia-plugins/loq-power/plugin.toml)) — 3 entry-точки с общими Luau-модулями `lib/` (`sys`, `json`, `presets`, `telemetry`, `ui_common`, `tab_main`, `tab_tune`, `tab_monitor`, `keyboard`):
    * **`status`** ([`widget.luau`](../user/local/share/noctalia-plugins/loq-power/widget.luau)):
      * Бейдж активного режима/TDP с цветом темы (`Low` / `Bal` / `Perf` / `Game` / `Max` / `CPU+`).
      * Читает `/run/loq-power/state.json` + sysfs без форков (WMI читает только в `custom`); фоновый тик 15 с (AC) / 25 с (BAT), реальные обновления приходят мгновенно по IPC (`onIpc("set", ...)` и `onIpc("refresh")`).

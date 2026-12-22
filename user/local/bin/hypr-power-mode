@@ -19,6 +19,7 @@ Manual override:
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass
 import glob
 import json
 import os
@@ -37,34 +38,51 @@ DBUS_DEST = "org.freedesktop.UPower.PowerProfiles"
 DBUS_PATH = "/org/freedesktop/UPower/PowerProfiles"
 MONITOR = "eDP-1"
 DEFAULT_SCALE = "1.25"
+PROFILE_RE = re.compile(r"'ActiveProfile':\s*<'([^']+)'>")
 
-PROFILES = {
-    "low": {
-        "mode": "1920x1080@60",
-        "width": 1920,
-        "height": 1080,
-        "refresh": 60.0,
-        "blur": "false",
-        "shadow": "false",
-        "animations": "false",
-        "active_opacity": "1",
-        "inactive_opacity": "1",
-        "vrr": "1",
-        "pw_force_quantum": "1024",
-    },
-    "full": {
-        "mode": "1920x1080@144",
-        "width": 1920,
-        "height": 1080,
-        "refresh": 144.0,
-        "blur": "true",
-        "shadow": "true",
-        "animations": "true",
-        "active_opacity": "0.95",
-        "inactive_opacity": "0.85",
-        "vrr": "3",
-        "pw_force_quantum": "0",
-    },
+
+@dataclass(frozen=True)
+class UiProfile:
+    mode: str
+    width: int
+    height: int
+    refresh: float
+    blur: str
+    shadow: str
+    animations: str
+    active_opacity: str
+    inactive_opacity: str
+    vrr: str
+    pw_force_quantum: str
+
+
+PROFILES: dict[str, UiProfile] = {
+    "low": UiProfile(
+        mode="1920x1080@60",
+        width=1920,
+        height=1080,
+        refresh=60.0,
+        blur="false",
+        shadow="false",
+        animations="false",
+        active_opacity="1",
+        inactive_opacity="1",
+        vrr="1",
+        pw_force_quantum="1024",
+    ),
+    "full": UiProfile(
+        mode="1920x1080@144",
+        width=1920,
+        height=1080,
+        refresh=144.0,
+        blur="true",
+        shadow="true",
+        animations="true",
+        active_opacity="0.95",
+        inactive_opacity="0.85",
+        vrr="3",
+        pw_force_quantum="0",
+    ),
 }
 
 UI_ALIASES = {
@@ -190,26 +208,27 @@ def run_hyprctl(args: list[str], env: dict[str, str], timeout: float = 5.0) -> s
         return subprocess.CompletedProcess(["hyprctl", *args], 127, "", str(exc))
 
 
-def read_monitor_state(env: dict[str, str]) -> dict[str, object] | None:
+def read_monitor_state(env: dict[str, str]) -> tuple[bool, dict[str, object] | None]:
+    """Return (hyprland_reachable, monitor_dict_or_None)."""
     res = run_hyprctl(["-j", "monitors"], env)
     if res.returncode != 0:
-        return None
+        return False, None
     try:
         monitors = json.loads(res.stdout)
         for m in monitors:
-            if m.get("name") == MONITOR:
-                return m
+            if isinstance(m, dict) and m.get("name") == MONITOR:
+                return True, m
     except (json.JSONDecodeError, TypeError):
         pass
-    return None
+    return True, None
 
 
-def apply_pipewire_quantum(quantum: str, env: dict[str, str]) -> bool:
+def _run_pw_metadata(args: list[str], env: dict[str, str]) -> subprocess.CompletedProcess[str] | None:
     if not shutil.which("pw-metadata"):
-        return False
+        return None
     try:
-        res = subprocess.run(
-            ["pw-metadata", "-n", "settings", "0", "clock.force-quantum", quantum],
+        return subprocess.run(
+            ["pw-metadata", "-n", "settings", "0", *args],
             env=env,
             capture_output=True,
             text=True,
@@ -218,6 +237,12 @@ def apply_pipewire_quantum(quantum: str, env: dict[str, str]) -> bool:
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         print(f"[hypr-power-mode] warning: pw-metadata error: {exc}", file=sys.stderr, flush=True)
+        return None
+
+
+def apply_pipewire_quantum(quantum: str, env: dict[str, str]) -> bool:
+    res = _run_pw_metadata(["clock.force-quantum", quantum], env)
+    if res is None:
         return False
     if res.returncode != 0:
         print(
@@ -231,20 +256,8 @@ def apply_pipewire_quantum(quantum: str, env: dict[str, str]) -> bool:
 
 
 def read_pipewire_quantum(env: dict[str, str]) -> str:
-    if not shutil.which("pw-metadata"):
-        return "N/A"
-    try:
-        res = subprocess.run(
-            ["pw-metadata", "-n", "settings", "0", "clock.force-quantum"],
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=5.0,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return "N/A"
-    if res.returncode != 0:
+    res = _run_pw_metadata(["clock.force-quantum"], env)
+    if res is None or res.returncode != 0:
         return "N/A"
     m = re.search(r"value:'([^']*)'", res.stdout)
     return m.group(1) if m else "N/A"
@@ -252,7 +265,7 @@ def read_pipewire_quantum(env: dict[str, str]) -> str:
 
 def apply_mode(mode: str, env: dict[str, str], reason: str = "") -> bool:
     cfg = PROFILES[mode]
-    mon = read_monitor_state(env)
+    _, mon = read_monitor_state(env)
     scale_str = DEFAULT_SCALE
     need_modeset = True
     if mon is not None:
@@ -263,30 +276,29 @@ def apply_mode(mode: str, env: dict[str, str], reason: str = "") -> bool:
         cur_h = mon.get("height")
         cur_hz = mon.get("refreshRate")
         if (
-            cur_w == cfg["width"]
-            and cur_h == cfg["height"]
+            cur_w == cfg.width
+            and cur_h == cfg.height
             and isinstance(cur_hz, (int, float))
-            and abs(float(cur_hz) - float(cfg["refresh"])) < 1.5
+            and abs(float(cur_hz) - cfg.refresh) < 1.5
         ):
             need_modeset = False
 
     parts: list[str] = []
     if need_modeset:
         parts.append(
-            f'hl.monitor({{ output = "{MONITOR}", mode = "{cfg["mode"]}", '
+            f'hl.monitor({{ output = "{MONITOR}", mode = "{cfg.mode}", '
             f'position = "auto", scale = "{scale_str}" }})'
         )
     parts.append(
         f'hl.config({{ decoration = {{ '
-        f'active_opacity = {cfg["active_opacity"]}, '
-        f'inactive_opacity = {cfg["inactive_opacity"]}, '
-        f'blur = {{ enabled = {cfg["blur"]} }}, '
-        f'shadow = {{ enabled = {cfg["shadow"]} }} '
-        f'}}, animations = {{ enabled = {cfg["animations"]} }}, '
-        f'misc = {{ vrr = {cfg["vrr"]} }} }})'
+        f'active_opacity = {cfg.active_opacity}, '
+        f'inactive_opacity = {cfg.inactive_opacity}, '
+        f'blur = {{ enabled = {cfg.blur} }}, '
+        f'shadow = {{ enabled = {cfg.shadow} }} '
+        f'}}, animations = {{ enabled = {cfg.animations} }}, '
+        f'misc = {{ vrr = {cfg.vrr} }} }})'
     )
-    lua_code = "; ".join(parts)
-    res = run_hyprctl(["eval", lua_code], env)
+    res = run_hyprctl(["eval", "; ".join(parts)], env)
     out = res.stdout.strip()
     if res.returncode != 0 or out != "ok":
         print(
@@ -296,15 +308,16 @@ def apply_mode(mode: str, env: dict[str, str], reason: str = "") -> bool:
             flush=True,
         )
         return False
-    pw_ok = apply_pipewire_quantum(cfg["pw_force_quantum"], env)
-    pw_str = cfg["pw_force_quantum"] if pw_ok else "skipped"
+
+    pw_ok = apply_pipewire_quantum(cfg.pw_force_quantum, env)
+    pw_str = cfg.pw_force_quantum if pw_ok else "skipped"
     why = f" [{reason}]" if reason else ""
-    mon_tag = cfg["mode"] if need_modeset else f"{cfg['mode']} (kept)"
+    mon_tag = cfg.mode if need_modeset else f"{cfg.mode} (kept)"
     print(
         f"[hypr-power-mode] applied '{mode}'{why} "
-        f"({MONITOR} {mon_tag}, vrr={cfg['vrr']}, blur={cfg['blur']}, "
-        f"opacity={cfg['active_opacity']}/{cfg['inactive_opacity']}, "
-        f"anim={cfg['animations']}, pw_quantum={pw_str})",
+        f"({MONITOR} {mon_tag}, vrr={cfg.vrr}, blur={cfg.blur}, "
+        f"opacity={cfg.active_opacity}/{cfg.inactive_opacity}, "
+        f"anim={cfg.animations}, pw_quantum={pw_str})",
         flush=True,
     )
     return True
@@ -328,23 +341,21 @@ def cmd_status(env: dict[str, str], brief: bool = False) -> int:
     ov = read_override(env)
     pw_q = read_pipewire_quantum(env)
 
-    mon_res = run_hyprctl(["-j", "monitors"], env)
-    if mon_res.returncode != 0:
+    reachable, mon = read_monitor_state(env)
+    if not reachable:
         if not brief:
             print("Hyprland     : unreachable (check HYPRLAND_INSTANCE_SIGNATURE)", file=sys.stderr)
         return 1
 
     disp_str = "N/A"
-    try:
-        monitors = json.loads(mon_res.stdout)
-        for m in monitors:
-            if m.get("name") == MONITOR:
-                disp_str = (
-                    f"{m['name']} {m['width']}x{m['height']}@{m['refreshRate']:.0f}Hz "
-                    f"(vrr={m.get('vrr')})"
-                )
-    except (json.JSONDecodeError, KeyError):
-        pass
+    if mon is not None:
+        try:
+            disp_str = (
+                f"{mon['name']} {mon['width']}x{mon['height']}@{float(mon['refreshRate']):.0f}Hz "
+                f"(vrr={mon.get('vrr')})"
+            )
+        except (KeyError, TypeError, ValueError):
+            pass
 
     blur = _get_hypr_option("decoration:blur:enabled", env)
     anim = _get_hypr_option("animations:enabled", env)
@@ -355,7 +366,9 @@ def cmd_status(env: dict[str, str], brief: bool = False) -> int:
 
     print(f"Power source : {'AC / External' if on_ac else 'Battery'}")
     print(f"TLP profile  : {tlp_prof}  (low -> 60Hz/no effects, balanced/performance -> 144Hz/effects)")
-    print(f"UI policy    : {'manual override: ' + ov + ' (until auto or next mode change)' if ov else 'auto (follows power mode)'}")
+    print(
+        f"UI policy    : {'manual override: ' + ov + ' (until auto or next mode change)' if ov else 'auto (follows power mode)'}"
+    )
     print(f"Display      : {disp_str}")
 
     for opt in (
@@ -410,159 +423,175 @@ def drain_lines(fd: int, buf: str) -> tuple[list[str], str, bool]:
     return [], buf, eof
 
 
-def cmd_watch(env: dict[str, str]) -> int:
-    stop = False
+class HyprPowerWatcher:
+    """Zero-polling selector loop synchronizing Hyprland/PipeWire with power profile & config reloads."""
 
-    def handle_signal(_signum: int, _frame: object) -> None:
-        nonlocal stop
-        stop = True
+    def __init__(self, env: dict[str, str]) -> None:
+        self.env = env
+        self.stop = False
+        self.current_ui = "full"
+        self.current_ac = True
+        self.dbus_proc: subprocess.Popen[bytes] | None = None
+        self.udev_proc: subprocess.Popen[bytes] | None = None
+        self.sock2: socket.socket | None = None
 
-    sig_r, sig_w = os.pipe()
-    os.set_blocking(sig_r, False)
-    os.set_blocking(sig_w, False)
-    old_wakeup_fd = signal.set_wakeup_fd(sig_w, warn_on_full_buffer=False)
-    signal.signal(signal.SIGTERM, handle_signal)
-    signal.signal(signal.SIGINT, handle_signal)
+    def _handle_dbus_lines(self, lines: list[str]) -> None:
+        for line in lines:
+            m = PROFILE_RE.search(line)
+            if not m:
+                continue
+            tlp_prof = m.group(1)
+            new_ui = ui_mode_from_tlp(tlp_prof)
+            prev_override = read_override(self.env)
+            write_override(None, self.env)
+            effective_prev = prev_override or self.current_ui
+            self.current_ui = new_ui
+            if new_ui != effective_prev:
+                apply_mode(self.current_ui, self.env, reason=f"mode {tlp_prof}")
 
-    # Apply immediately on startup (retry briefly if Hyprland socket isn't ready yet)
-    current_ui, reason = resolve_target_mode(env)
-    current_ac = read_ac_online()
-    for attempt in range(5):
-        if apply_mode(current_ui, env, reason=reason):
-            break
-        if attempt < 4:
-            time.sleep(0.5)
+    def _handle_udev_lines(self, lines: list[str]) -> None:
+        for line in lines:
+            if "power_supply" not in line:
+                continue
+            new_ac = read_ac_online()
+            if new_ac == self.current_ac:
+                continue
+            self.current_ac = new_ac
+            # Fallback only if tlp-pd D-Bus monitor is unavailable
+            if self.dbus_proc is None or self.dbus_proc.poll() is not None:
+                write_override(None, self.env)
+                new_ui = "full" if self.current_ac else "low"
+                if new_ui != self.current_ui:
+                    self.current_ui = new_ui
+                    apply_mode(self.current_ui, self.env, reason="AC" if self.current_ac else "Battery")
 
-    dbus_proc: subprocess.Popen[bytes] | None = None
-    if shutil.which("gdbus"):
-        dbus_proc = subprocess.Popen(
-            ["gdbus", "monitor", "--system", "--dest", DBUS_DEST, "--object-path", DBUS_PATH],
+    def _handle_hypr_events(self, lines: list[str]) -> None:
+        for ev_line in lines:
+            if ev_line.startswith("configreloaded>>"):
+                time.sleep(0.15)
+                target_ui, reason = resolve_target_mode(self.env)
+                self.current_ui = target_ui
+                apply_mode(self.current_ui, self.env, reason=f"reload/{reason}")
+
+    def run(self) -> int:
+        def handle_signal(_signum: int, _frame: object) -> None:
+            self.stop = True
+
+        sig_r, sig_w = os.pipe()
+        os.set_blocking(sig_r, False)
+        os.set_blocking(sig_w, False)
+        old_wakeup_fd = signal.set_wakeup_fd(sig_w, warn_on_full_buffer=False)
+        signal.signal(signal.SIGTERM, handle_signal)
+        signal.signal(signal.SIGINT, handle_signal)
+
+        # Apply immediately on startup (retry briefly if Hyprland socket isn't ready yet)
+        self.current_ui, reason = resolve_target_mode(self.env)
+        self.current_ac = read_ac_online()
+        for attempt in range(5):
+            if apply_mode(self.current_ui, self.env, reason=reason):
+                break
+            if attempt < 4:
+                time.sleep(0.5)
+
+        if shutil.which("gdbus"):
+            self.dbus_proc = subprocess.Popen(
+                ["gdbus", "monitor", "--system", "--dest", DBUS_DEST, "--object-path", DBUS_PATH],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                bufsize=0,
+            )
+            assert self.dbus_proc.stdout is not None
+            os.set_blocking(self.dbus_proc.stdout.fileno(), False)
+
+        self.udev_proc = subprocess.Popen(
+            ["udevadm", "monitor", "--udev", "--subsystem-match=power_supply"],
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             bufsize=0,
         )
-        assert dbus_proc.stdout is not None
-        os.set_blocking(dbus_proc.stdout.fileno(), False)
+        assert self.udev_proc.stdout is not None
+        os.set_blocking(self.udev_proc.stdout.fileno(), False)
 
-    udev_proc = subprocess.Popen(
-        ["udevadm", "monitor", "--udev", "--subsystem-match=power_supply"],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        bufsize=0,
-    )
-    assert udev_proc.stdout is not None
-    os.set_blocking(udev_proc.stdout.fileno(), False)
+        sel = selectors.DefaultSelector()
+        sel.register(sig_r, selectors.EVENT_READ, data="sig")
+        if self.dbus_proc is not None and self.dbus_proc.stdout is not None:
+            sel.register(self.dbus_proc.stdout.fileno(), selectors.EVENT_READ, data="dbus")
+        sel.register(self.udev_proc.stdout.fileno(), selectors.EVENT_READ, data="udev")
 
-    sel = selectors.DefaultSelector()
-    sel.register(sig_r, selectors.EVENT_READ, data="sig")
-    if dbus_proc is not None and dbus_proc.stdout is not None:
-        sel.register(dbus_proc.stdout.fileno(), selectors.EVENT_READ, data="dbus")
-    sel.register(udev_proc.stdout.fileno(), selectors.EVENT_READ, data="udev")
+        self.sock2 = connect_hypr_socket2(self.env)
+        if self.sock2 is not None:
+            sel.register(self.sock2, selectors.EVENT_READ, data="hypr")
 
-    sock2 = connect_hypr_socket2(env)
-    if sock2 is not None:
-        sel.register(sock2, selectors.EVENT_READ, data="hypr")
+        dbus_buf = ""
+        udev_buf = ""
+        sock2_buf = ""
 
-    profile_re = re.compile(r"'ActiveProfile':\s*<'([^']+)'>")
-    dbus_buf = ""
-    udev_buf = ""
-    sock2_buf = ""
-
-    try:
-        while not stop:
-            events = sel.select(timeout=None)
-            for key, _ in events:
-                if key.data == "sig":
-                    try:
-                        os.read(sig_r, 64)
-                    except BlockingIOError:
-                        pass
-                    continue
-
-                if key.data == "dbus" and dbus_proc is not None and dbus_proc.stdout is not None:
-                    lines, dbus_buf, eof = drain_lines(dbus_proc.stdout.fileno(), dbus_buf)
-                    for line in lines:
-                        m = profile_re.search(line)
-                        if m:
-                            tlp_prof = m.group(1)
-                            new_ui = ui_mode_from_tlp(tlp_prof)
-                            # Mode change resets manual UI override so UI stays synced with mode
-                            prev_override = read_override(env)
-                            write_override(None, env)
-                            effective_prev = prev_override or current_ui
-                            if new_ui != effective_prev:
-                                current_ui = new_ui
-                                apply_mode(current_ui, env, reason=f"mode {tlp_prof}")
-                            else:
-                                current_ui = new_ui
-                    if eof:
+        try:
+            while not self.stop:
+                for key, _ in sel.select(timeout=None):
+                    if key.data == "sig":
                         try:
-                            sel.unregister(dbus_proc.stdout.fileno())
-                        except KeyError:
+                            os.read(sig_r, 64)
+                        except BlockingIOError:
                             pass
+                    elif key.data == "dbus" and self.dbus_proc is not None and self.dbus_proc.stdout is not None:
+                        lines, dbus_buf, eof = drain_lines(self.dbus_proc.stdout.fileno(), dbus_buf)
+                        self._handle_dbus_lines(lines)
+                        if eof:
+                            try:
+                                sel.unregister(self.dbus_proc.stdout.fileno())
+                            except KeyError:
+                                pass
+                            try:
+                                self.dbus_proc.wait(timeout=1)
+                            except subprocess.TimeoutExpired:
+                                self.dbus_proc.kill()
+                            self.dbus_proc = None
+                    elif key.data == "udev" and self.udev_proc is not None and self.udev_proc.stdout is not None:
+                        lines, udev_buf, eof = drain_lines(self.udev_proc.stdout.fileno(), udev_buf)
+                        self._handle_udev_lines(lines)
+                        if eof:
+                            self.stop = True
+                            break
+                    elif key.data == "hypr" and self.sock2 is not None:
                         try:
-                            dbus_proc.wait(timeout=1)
-                        except subprocess.TimeoutExpired:
-                            dbus_proc.kill()
-                        dbus_proc = None
-
-                elif key.data == "udev" and udev_proc.stdout is not None:
-                    lines, udev_buf, eof = drain_lines(udev_proc.stdout.fileno(), udev_buf)
-                    for line in lines:
-                        if "power_supply" in line:
-                            new_ac = read_ac_online()
-                            if new_ac != current_ac:
-                                current_ac = new_ac
-                                # Fallback only if tlp-pd D-Bus isn't running
-                                if dbus_proc is None or dbus_proc.poll() is not None:
-                                    write_override(None, env)
-                                    new_ui = "full" if current_ac else "low"
-                                    if new_ui != current_ui:
-                                        current_ui = new_ui
-                                        apply_mode(current_ui, env, reason="AC" if current_ac else "Battery")
-                    if eof:
-                        stop = True
-                        break
-
-                elif key.data == "hypr" and sock2 is not None:
+                            chunk = self.sock2.recv(4096)
+                        except BlockingIOError:
+                            continue
+                        except OSError:
+                            chunk = b""
+                        if not chunk:
+                            sel.unregister(self.sock2)
+                            self.sock2.close()
+                            self.sock2 = None
+                            continue
+                        sock2_buf += chunk.decode("utf-8", errors="ignore")
+                        if "\n" in sock2_buf:
+                            parts = sock2_buf.split("\n")
+                            sock2_buf = parts[-1]
+                            self._handle_hypr_events(parts[:-1])
+        finally:
+            sel.close()
+            signal.set_wakeup_fd(old_wakeup_fd)
+            os.close(sig_r)
+            os.close(sig_w)
+            if self.sock2 is not None:
+                self.sock2.close()
+            for p in (self.dbus_proc, self.udev_proc):
+                if p is not None and p.poll() is None:
+                    p.terminate()
                     try:
-                        chunk = sock2.recv(4096)
-                    except BlockingIOError:
-                        continue
-                    except OSError:
-                        chunk = b""
-                    if not chunk:
-                        sel.unregister(sock2)
-                        sock2.close()
-                        sock2 = None
-                        continue
-                    sock2_buf += chunk.decode("utf-8", errors="ignore")
-                    while "\n" in sock2_buf:
-                        ev_line, sock2_buf = sock2_buf.split("\n", 1)
-                        if ev_line.startswith("configreloaded>>"):
-                            time.sleep(0.15)
-                            target_ui, reason = resolve_target_mode(env)
-                            current_ui = target_ui
-                            apply_mode(current_ui, env, reason=f"reload/{reason}")
-    finally:
-        sel.close()
-        signal.set_wakeup_fd(old_wakeup_fd)
-        os.close(sig_r)
-        os.close(sig_w)
-        if sock2 is not None:
-            sock2.close()
-        for p in (dbus_proc, udev_proc):
-            if p is not None and p.poll() is None:
-                p.terminate()
-                try:
-                    p.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    p.kill()
-
-    return 0
+                        p.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        p.kill()
+        return 0
 
 
-def main() -> int:
+def cmd_watch(env: dict[str, str]) -> int:
+    return HyprPowerWatcher(env).run()
+
+
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="hypr-power-mode",
         description="Switch Hyprland refresh rate, visuals & PipeWire quantum following power mode (low <-> full).",
@@ -575,7 +604,7 @@ def main() -> int:
         help="Action to perform (default: auto)",
     )
     parser.add_argument("--brief", action="store_true", help="Compact one-line status output")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     env = detect_hypr_env()
 
     if args.action == "status":

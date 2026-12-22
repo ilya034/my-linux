@@ -91,6 +91,12 @@ install_power() {
     install -Dm644 "$REPO_DIR/system/etc/systemd/system/nvidia-powerd.service.d/10-no-cpufreq-write.conf" \
         /etc/systemd/system/nvidia-powerd.service.d/10-no-cpufreq-write.conf
     install -Dm755 "$REPO_DIR/loq-power/loq-power" /usr/local/bin/loq-power
+    rm -rf /usr/local/lib/loq-power/loq_power
+    install -dm755 /usr/local/lib/loq-power/loq_power
+    local py
+    for py in "$REPO_DIR"/loq-power/loq_power/*.py; do
+        install -Dm644 "$py" "/usr/local/lib/loq-power/loq_power/$(basename "$py")"
+    done
 
     install -Dm644 "$REPO_DIR/system/etc/systemd/system/loq-power.service" \
         /etc/systemd/system/loq-power.service
@@ -241,7 +247,7 @@ install_user() {
     while IFS= read -r -d '' f; do
         rel="${f#"$REPO_DIR/user/local/share/noctalia-plugins/"}"
         install_user_file 644 "$f" "$USER_HOME/.local/share/noctalia-plugins/$rel"
-    done < <(find "$REPO_DIR/user/local/share/noctalia-plugins" -type f -print0)
+    done < <(find "$REPO_DIR/user/local/share/noctalia-plugins" -type f \( -name '*.luau' -o -name '*.toml' \) -print0)
 
     if [[ $EUID -eq 0 ]]; then
         chown -R "$USER_NAME:$USER_NAME" "$USER_HOME/.local/share/noctalia-plugins"

@@ -9,13 +9,14 @@
   - [`loq-power-architecture.md`](docs/loq-power-architecture.md) — архитектура `loq-power`, CLI-шпаргалка, демоны (`loq-power watch`, `hypr-power-mode`), кастомизация и плагины Noctalia.
   - [`loq-power-reference.md`](docs/loq-power-reference.md) — сводка системных оптимизаций (BIOS, Limine, `modprobe.d`, TLP, C-states/PC8, NVMe, сон/гибернация, замеры ватт).
 - `loq-power/`
-  - [`loq-power`](loq-power/loq-power) — единый CLI и zero-polling демон управления питанием (`/usr/local/bin/loq-power`).
+  - [`loq-power`](loq-power/loq-power) + `loq_power/` — модульный CLI и zero-polling демон управления питанием (`/usr/local/bin/loq-power` + `/usr/local/lib/loq-power/loq_power/`).
   - [`check-undervolt.sh`](loq-power/check-undervolt.sh) — read-only проверка разблокировки андервольта CPU (MSR `0x194` / `0x150`).
 - `system/` — единственный источник правды для системных файлов (`/etc/` и `/usr/lib/systemd/system-sleep/`): `tlp.d`, `modprobe.d`, `udev/rules.d`, `systemd`, `sysctl.d`, `scx_loader.toml`, `NetworkManager/dispatcher.d`, `intel-undervolt.conf`.
 - `user/` — пользовательские скрипты, плагины и конфиги:
   - `user/local/bin/` — `hypr-power-mode`, `prime-run`.
-  - `user/local/share/noctalia-plugins/` — плагины `loq-power`, `smart-gpu`, `battery-power`.
+  - `user/local/share/noctalia-plugins/` — плагины `loq-power` (с общими модулями `lib/*.luau`), `smart-gpu`, `battery-power`.
   - `user/config/` — `noctalia/config.toml`, `systemd/user/hypr-power-mode.service`, `uwsm/env*`, `hypr/hypridle.conf`.
+- `tests/` — автотесты Python (`unittest`) и Luau-плагинов Noctalia.
 
 ## Установка
 
