@@ -1,11 +1,11 @@
-# Variant 1: Two capsules in bar (Hardware left + Power/Battery right) + popup dashboard on click
+# Minimal contrast bar: capsules only for clock, workspaces, and tray drawer
 [accessibility]
 ui_scale = 1.20
 
 [bar.default]
 center = [ "workspaces" ]
 concave_edge_corners = true
-end = [ "media", "spacer_1", "tray", "group:g2", "group:g3", "session" ]
+end = [ "media", "spacer_1", "tray", "spacer_1", "notifications", "network", "bluetooth", "input_volume", "volume", "keyboard_layout", "battery_power", "session" ]
 margin_edge = 0
 margin_ends = 0
 radius_bottom_left = 12
@@ -13,32 +13,8 @@ radius_bottom_right = 12
 radius_top_left = 0
 radius_top_right = 0
 scale = 1.10
-start = [ "clock", "spacer_1", "group:g1" ]
+start = [ "clock", "spacer_1", "loq_power", "loq_cpu", "smart_gpu" ]
 thickness = 35
-
-    [[bar.default.capsule_group]]
-    border = ""
-    fill = "on_secondary"
-    id = "g1"
-    members = [ "loq_cpu", "smart_gpu" ]
-    opacity = 1.0
-    padding = 6.0
-
-    [[bar.default.capsule_group]]
-    border = ""
-    fill = "on_secondary"
-    id = "g2"
-    members = [ "loq_power", "battery_power" ]
-    opacity = 1.0
-    padding = 6.0
-
-    [[bar.default.capsule_group]]
-    border = ""
-    fill = "on_secondary"
-    id = "g3"
-    members = [ "notifications", "network", "input_volume", "volume", "keyboard_layout" ]
-    opacity = 1.0
-    padding = 6.0
 
 [calendar]
 event_date_format = "%a %e %B"
@@ -131,11 +107,17 @@ format = "{:%H:%M %a %m/%d/%y}"
 hide_when_no_media = true
 title_scroll = "on_hover"
 
+[widget.bluetooth]
+color = "secondary"
+show_label = false
+
 [widget.network]
 color = "secondary"
+show_label = false
 
 [widget.notifications]
 color = "secondary"
+hide_when_no_unread = true
 
 [widget.session]
 color = "error"
@@ -158,6 +140,9 @@ type = "local/battery-power:power"
 [widget.tray]
 capsule = true
 capsule_fill = "on_secondary"
+color = "secondary"
+drawer = true
+pinned = [ "tray-icon tray app clash-verge-rev-tray", "clash-verge", "AyuGramDesktop" ]
 
 [widget.input_volume]
 color = "secondary"
@@ -173,6 +158,7 @@ show_label = false
 [widget.keyboard_layout]
 color = "secondary"
 hide_when_single_layout = false
+show_glyph = false
 
 [widget.workspaces]
 active_pill_size = 2.5
