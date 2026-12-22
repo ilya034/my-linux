@@ -1,11 +1,11 @@
-# Minimal contrast bar: capsules only for clock, workspaces, and tray drawer
+# Minimal contrast bar: capsules only for workspaces and tray drawer
 [accessibility]
 ui_scale = 1.20
 
 [bar.default]
 center = [ "workspaces" ]
 concave_edge_corners = true
-end = [ "media", "spacer_1", "tray", "spacer_1", "notifications", "network", "bluetooth", "input_volume", "volume", "keyboard_layout", "battery_power", "session" ]
+end = [ "media", "spacer_1", "tray", "spacer_1", "notifications", "input_volume", "volume", "network", "bluetooth", "keyboard_layout", "battery_power", "session" ]
 margin_edge = 0
 margin_ends = 0
 radius_bottom_left = 12
@@ -98,8 +98,6 @@ wallpaper_scheme = "m3-tonal-spot"
     output_path = "$XDG_DATA_HOME/sshp-colors.sh"
 
 [widget.clock]
-capsule = true
-capsule_fill = "on_secondary"
 color = "secondary"
 format = "{:%H:%M %a %m/%d/%y}"
 
