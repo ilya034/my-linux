@@ -273,6 +273,7 @@ class WatchDaemon:
             cur_tlp = read_tlp_profile()
             st = load_state()
             had_custom_tdp = bool(st.get("tdp"))
+            had_manual_fan = bool(st.get("fan_target"))
             if cur_tlp != target_tlp:
                 print(
                     f"[loq-power] Fn+Q / EC settled -> {final_ec}; "
@@ -284,9 +285,9 @@ class WatchDaemon:
                 push_noctalia_mode_and_osd(mapped_mode, mapped_mode, title, desc, icon)
                 update_state(mode=mapped_mode, tdp=None, tdp_desc=None)
                 set_tlp_profile(target_tlp, wait_settle=False, quiet=False)
-            elif had_custom_tdp and st.get("mode") == mapped_mode:
+            elif (had_custom_tdp or had_manual_fan) and st.get("mode") == mapped_mode:
                 print(
-                    f"[loq-power] Fn+Q / EC settled -> {final_ec} (exiting custom TDP -> stock {mapped_mode})",
+                    f"[loq-power] Fn+Q / EC settled -> {final_ec} (exiting custom -> stock {mapped_mode})",
                     flush=True,
                 )
                 clear_watch_suppress()

@@ -46,6 +46,17 @@ function M.trim(s)
     return (s:gsub("^%s+", ""):gsub("%s+$", ""))
 end
 
+function M.parseBool(val)
+    if type(val) == "boolean" then
+        return val
+    end
+    if type(val) == "number" then
+        return val ~= 0
+    end
+    local s = M.trim(tostring(val or "")):lower()
+    return s == "true" or s == "1" or s == "on" or s == "yes"
+end
+
 function M.clamp(v, lo, hi)
     if v < lo then
         return lo

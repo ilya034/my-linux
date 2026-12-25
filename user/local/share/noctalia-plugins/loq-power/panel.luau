@@ -27,11 +27,13 @@ local st = {
     fanDraftRpm = nil,
     fanStepSeq = 0,
     lastFanInfo = nil,
+    lastRenderedFanSliderVal = nil,
     lastSnapshot = nil,
     renderedPresets = {},
 
     wmiDrafts = {},
     wmiStepSeq = {},
+    lastRenderedWmiVals = {},
     presetNameDraft = "",
     presetNameTouched = false,
     presetInputRev = 0,
@@ -219,6 +221,20 @@ render = function()
     end
     local s = takeSnapshot()
 
+    if s.fanInfo and s.fanInfo.writable then
+        st.lastRenderedFanSliderVal = tabMain.effectiveFanRpm(s.fanInfo, st.fanDraftRpm)
+    else
+        st.lastRenderedFanSliderVal = nil
+    end
+    st.lastRenderedWmiVals = {}
+    if s.wmi and s.wmi.available then
+        for _, spec in ipairs(presets.WMI_SPECS) do
+            if s.wmi.bounds[spec.key] and s.wmi.bounds[spec.key].exists then
+                st.lastRenderedWmiVals[spec.key] = tabTune.effectiveWmiValue(s, st.wmiDrafts, spec.key)
+            end
+        end
+    end
+
     if not st.presetNameTouched then
         if s.tdp and s.tdp ~= "custom" and s.presetsByName[s.tdp] and st.presetNameDraft ~= s.tdp then
             st.presetNameDraft = s.tdp
@@ -320,7 +336,9 @@ function onClose()
     st.isOpen = false
     st.openSession = st.openSession + 1
     st.fanDraftRpm = nil
+    st.lastRenderedFanSliderVal = nil
     st.wmiDrafts = {}
+    st.lastRenderedWmiVals = {}
     st.kbActive = false
     setPanelTicks(false)
 end
@@ -354,6 +372,7 @@ function onIpc(event, payload)
         clearOptimistic("fan")
         clearOptimistic("wmi")
         clearOptimistic("powerd")
+        clearOptimistic("bat")
         st.fanDraftRpm = nil
         st.statusNote = nil
         if st.isOpen then
@@ -465,7 +484,7 @@ function onUiFull()
 end
 
 function onBatToggle(checked)
-    if checked then
+    if sys.parseBool(checked) then
         runCmd("loq-power battery conservation", "Заряд: 80% Eco...", { batEco = true }, false, "bat")
     else
         runCmd("loq-power battery full", "Заряд: 100% Full...", { batEco = false }, false, "bat")
@@ -502,13 +521,20 @@ local function commitWmiChanges(changes, noteText)
 end
 
 local function handleWmiSlide(key, val)
+    if not st.isOpen then
+        return
+    end
     local num = tonumber(val)
     local s = st.lastSnapshot
     if not num or not s or not s.wmi.bounds[key] then
         return
     end
     local b = s.wmi.bounds[key]
-    st.wmiDrafts[key] = sys.clamp(math.floor(num + 0.5), b.min, b.max)
+    local nextVal = sys.clamp(math.floor(num + 0.5), b.min, b.max)
+    if nextVal == st.lastRenderedWmiVals[key] then
+        return
+    end
+    st.wmiDrafts[key] = nextVal
     render()
 end
 
@@ -618,7 +644,7 @@ function onWmiApplyAll()
 end
 
 function onPowerdToggle(checked)
-    local on = (checked == true)
+    local on = sys.parseBool(checked)
     runCmd(
         "loq-power gpu powerd " .. (on and "on" or "off"),
         on and "Запускаю nvidia-powerd..." or "Останавливаю nvidia-powerd...",
@@ -734,12 +760,20 @@ function onFanAuto()
 end
 
 function onFanSliderChange(val)
+    if not st.isOpen then
+        return
+    end
     local num = tonumber(val)
     if not num then
         return
     end
     local step = (st.lastFanInfo and st.lastFanInfo.step) or sys.FAN_DEFAULT_STEP
-    st.fanDraftRpm = sys.clamp(sys.roundStep(num, step), sys.FAN_MIN_RPM, sys.FAN_MAX_RPM)
+    local nextRpm = sys.clamp(sys.roundStep(num, step), sys.FAN_MIN_RPM, sys.FAN_MAX_RPM)
+    -- Ignore programmatic onChange echoes fired when render() updates slider.value (e.g. live RPM in Auto mode or after Auto reset)
+    if nextRpm == st.lastRenderedFanSliderVal then
+        return
+    end
+    st.fanDraftRpm = nextRpm
     render()
 end
 

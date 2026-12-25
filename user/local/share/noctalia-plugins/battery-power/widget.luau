@@ -156,7 +156,16 @@ function update()
     local discharging = (status == "Discharging") or (not onAc)
     local charging = (status == "Charging")
 
-    setIntervalCached((discharging or charging) and TICK_ACTIVE_MS or TICK_IDLE_AC_MS)
+    local waitingChargeStart = onAc
+        and not discharging
+        and not charging
+        and not chargeTypes:find("%[Long_Life%]")
+        and pct ~= nil
+        and pct < 95
+
+    setIntervalCached(
+        waitingChargeStart and 2000 or ((discharging or charging) and TICK_ACTIVE_MS or TICK_IDLE_AC_MS)
+    )
 
     local text = pctStr
     local color = "on_surface"

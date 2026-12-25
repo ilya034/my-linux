@@ -269,9 +269,70 @@ do
     end
     assert(foundSave, "expected preset save command for cool-render")
 
-    -- Test fan controls & IPC
+    -- Test fan controls, programmatic slider onChange echo suppression, & IPC
+    local function findNode(tree, pred)
+        if type(tree) ~= "table" then
+            return nil
+        end
+        if pred(tree) then
+            return tree
+        end
+        for _, child in ipairs(tree.children or {}) do
+            local found = findNode(child, pred)
+            if found then
+                return found
+            end
+        end
+        return nil
+    end
+    local function findAutoBtn(tree)
+        return findNode(tree, function(n)
+            return n.kind == "button" and n.props.onClick == "onFanAuto"
+        end)
+    end
+
+    -- Simulate live fan RPM changing in Auto mode and Noctalia echoing onChange(newVal)
+    files["/sys/class/hwmon/hwmon3/fan1_input"] = "2400\n"
+    p.env.update()
+    p.env.onFanSliderChange(2400)
+    local autoBtnAfterEcho = findAutoBtn(p.renderedTrees[#p.renderedTrees])
+    assert(autoBtnAfterEcho and autoBtnAfterEcho.props.variant == "primary", "programmatic slider echo must not knock Auto off")
+
+    -- Real user drag to a different RPM sets draft (Auto becomes secondary) and commits
+    p.env.onFanSliderChange(3600)
+    local autoBtnDraft = findAutoBtn(p.renderedTrees[#p.renderedTrees])
+    assert(autoBtnDraft and autoBtnDraft.props.variant == "secondary", "manual drag must switch Auto button to secondary")
     p.env.onFanSliderCommit(3600)
+
+    -- Clicking Auto resets slider back to live RPM; echo of live RPM must keep Auto primary
     p.env.onFanAuto()
+    p.env.onFanSliderChange(2400)
+    local autoBtnAfterReset = findAutoBtn(p.renderedTrees[#p.renderedTrees])
+    assert(autoBtnAfterReset and autoBtnAfterReset.props.variant == "primary", "Auto button must stay primary after onFanAuto + slider echo")
+
+    -- Test ui.toggle string payloads ("true"/"false" from Noctalia C++ Toggle) and boolean payloads (from keyboard nav)
+    local function lastCmd()
+        return p.ranCmds[#p.ranCmds] and p.ranCmds[#p.ranCmds].cmd or nil
+    end
+
+    p.env.onBatToggle("false")
+    assert(lastCmd() == "loq-power battery full", "expected battery full for string 'false', got " .. tostring(lastCmd()))
+    p.env.onBatToggle("true")
+    assert(lastCmd() == "loq-power battery conservation", "expected battery conservation for string 'true', got " .. tostring(lastCmd()))
+    p.env.onBatToggle(false)
+    assert(lastCmd() == "loq-power battery full", "expected battery full for boolean false, got " .. tostring(lastCmd()))
+    p.env.onBatToggle(true)
+    assert(lastCmd() == "loq-power battery conservation", "expected battery conservation for boolean true, got " .. tostring(lastCmd()))
+
+    p.env.onPowerdToggle("true")
+    assert(lastCmd() == "loq-power gpu powerd on", "expected powerd on for string 'true', got " .. tostring(lastCmd()))
+    p.env.onPowerdToggle("false")
+    assert(lastCmd() == "loq-power gpu powerd off", "expected powerd off for string 'false', got " .. tostring(lastCmd()))
+    p.env.onPowerdToggle(true)
+    assert(lastCmd() == "loq-power gpu powerd on", "expected powerd on for boolean true, got " .. tostring(lastCmd()))
+    p.env.onPowerdToggle(false)
+    assert(lastCmd() == "loq-power gpu powerd off", "expected powerd off for boolean false, got " .. tostring(lastCmd()))
+
     p.env.onIpc("set", "low")
     p.env.onIpc("refresh")
     p.env.onClose()
@@ -297,6 +358,16 @@ do
     b.env.update()
     assert(b.widgetState.text == "80% · 8.5W", "expected '80% · 8.5W', got " .. tostring(b.widgetState.text))
     assert(b.widgetState.tooltip:find("Осталось:") ~= nil)
+
+    -- Transition from Long_Life to Standard while EC has not yet flipped status to Charging
+    files["/sys/class/power_supply/ACAD/online"] = "1\n"
+    files["/sys/class/power_supply/BAT1/capacity"] = "78\n"
+    files["/sys/class/power_supply/BAT1/status"] = "Not charging\n"
+    files["/sys/class/power_supply/BAT1/charge_types"] = "Fast [Standard] Long_Life\n"
+    files["/sys/class/power_supply/BAT1/power_now"] = "0\n"
+    b.env.onIpc("refresh")
+    assert(b.widgetState.glyph == "plug", "expected plug glyph in Standard non-charging state, got " .. tostring(b.widgetState.glyph))
+    assert(b.widgetState.interval == 2000, "expected fast 2s poll while waiting for charge start, got " .. tostring(b.widgetState.interval))
 end
 
 print("ALL NOCTALIA LUAU PLUGIN TESTS PASSED!")
