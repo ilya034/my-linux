@@ -23,7 +23,7 @@ end
 
 local function makeMockUi()
     local u = {}
-    for _, name in ipairs({ "row", "column", "label", "glyph", "button", "slider", "toggle", "separator", "input", "ring", "graph", "progress" }) do
+    for _, name in ipairs({ "row", "column", "label", "glyph", "button", "segmented", "slider", "toggle", "separator", "input", "ring", "graph", "progress" }) do
         u[name] = function(props, children)
             return { kind = name, props = props or {}, children = children or {} }
         end
@@ -298,10 +298,10 @@ do
     local autoBtnAfterEcho = findAutoBtn(p.renderedTrees[#p.renderedTrees])
     assert(autoBtnAfterEcho and autoBtnAfterEcho.props.variant == "primary", "programmatic slider echo must not knock Auto off")
 
-    -- Real user drag to a different RPM sets draft (Auto becomes secondary) and commits
+    -- Real user drag to a different RPM sets draft (Auto becomes default) and commits
     p.env.onFanSliderChange(3600)
     local autoBtnDraft = findAutoBtn(p.renderedTrees[#p.renderedTrees])
-    assert(autoBtnDraft and autoBtnDraft.props.variant == "secondary", "manual drag must switch Auto button to secondary")
+    assert(autoBtnDraft and autoBtnDraft.props.variant == "default", "manual drag must switch Auto button to default")
     p.env.onFanSliderCommit(3600)
 
     -- Clicking Auto resets slider back to live RPM; echo of live RPM must keep Auto primary
@@ -310,10 +310,77 @@ do
     local autoBtnAfterReset = findAutoBtn(p.renderedTrees[#p.renderedTrees])
     assert(autoBtnAfterReset and autoBtnAfterReset.props.variant == "primary", "Auto button must stay primary after onFanAuto + slider echo")
 
-    -- Test ui.toggle string payloads ("true"/"false" from Noctalia C++ Toggle) and boolean payloads (from keyboard nav)
+    -- Verify Noctalia Control Center button styling & native ui.segmented controls
+    local function collectNodes(tree, pred, acc)
+        acc = acc or {}
+        if type(tree) ~= "table" then
+            return acc
+        end
+        if pred(tree) then
+            table.insert(acc, tree)
+        end
+        for _, child in ipairs(tree.children or {}) do
+            collectNodes(child, pred, acc)
+        end
+        return acc
+    end
+
+    local mainTree = p.renderedTrees[#p.renderedTrees]
+    local tabSeg = findNode(mainTree, function(n)
+        return n.kind == "segmented" and n.props.onChange == "onTabChange"
+    end)
+    assert(tabSeg and tabSeg.props.selectedIndex == 0, "main tab segmented control must use 0-based selectedIndex 0")
+    local uiSeg = findNode(mainTree, function(n)
+        return n.kind == "segmented" and n.props.onChange == "onUiChange"
+    end)
+    assert(uiSeg and uiSeg.props.selectedIndex == 0, "auto display segmented control must use 0-based selectedIndex 0")
+
+    local mainButtons = collectNodes(mainTree, function(n) return n.kind == "button" end)
+    for _, btn in ipairs(mainButtons) do
+        assert(btn.props.variant ~= "secondary", "unexpected 'secondary' button variant on main tab: " .. tostring(btn.props.text))
+        if btn.props.text == "−" or btn.props.text == "+" then
+            assert(btn.props.variant == "outline", "stepper button must use outline variant")
+        end
+    end
+
+    -- Verify keyboard focus uses Noctalia secondary role (not primary)
+    p.env.onKey("Down", true, false) -- move focus to an inactive tile
+    local focusedTile = findNode(p.renderedTrees[#p.renderedTrees], function(n)
+        return n.kind == "column" and n.props.border == "secondary" and n.props.borderWidth == 2
+    end)
+    assert(focusedTile ~= nil, "keyboard focus must use secondary border ring")
+
+    -- Test native ui.segmented callbacks (index string + value string from Noctalia C++)
+    p.env.onTabChange("1", "tune")
+    local tuneTabSeg = findNode(p.renderedTrees[#p.renderedTrees], function(n)
+        return n.kind == "segmented" and n.props.onChange == "onTabChange"
+    end)
+    assert(tuneTabSeg and tuneTabSeg.props.selectedIndex == 1, "tune tab must set selectedIndex 1")
+
+    -- Select custom preset to verify Delete button uses destructive variant and no secondary buttons exist
+    p.env.onPresetNameChange("silent-game")
+    local tuneTree = p.renderedTrees[#p.renderedTrees]
+    local delBtn = findNode(tuneTree, function(n)
+        return n.kind == "button" and n.props.onClick == "onPresetDelete"
+    end)
+    assert(delBtn and delBtn.props.variant == "destructive", "Delete preset button must use destructive variant")
+    local tuneButtons = collectNodes(tuneTree, function(n) return n.kind == "button" end)
+    for _, btn in ipairs(tuneButtons) do
+        assert(btn.props.variant ~= "secondary", "unexpected 'secondary' button variant on tune tab: " .. tostring(btn.props.text))
+    end
+
+    p.env.onTabChange("0", "main")
     local function lastCmd()
         return p.ranCmds[#p.ranCmds] and p.ranCmds[#p.ranCmds].cmd or nil
     end
+    p.env.onUiChange("1", "low")
+    assert(lastCmd() == "loq-power ui low", "expected ui low from onUiChange, got " .. tostring(lastCmd()))
+    p.env.onUiChange("2", "full")
+    assert(lastCmd() == "loq-power ui full", "expected ui full from onUiChange, got " .. tostring(lastCmd()))
+    p.env.onUiChange("0", "auto")
+    assert(lastCmd() == "loq-power ui auto", "expected ui auto from onUiChange, got " .. tostring(lastCmd()))
+
+    -- Test ui.toggle string payloads ("true"/"false" from Noctalia C++ Toggle) and boolean payloads (from keyboard nav)
 
     p.env.onBatToggle("false")
     assert(lastCmd() == "loq-power battery full", "expected battery full for string 'false', got " .. tostring(lastCmd()))

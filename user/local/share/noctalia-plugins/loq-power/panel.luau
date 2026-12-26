@@ -386,6 +386,25 @@ end
 -- Control Callbacks: Tabs, Modes, Presets, UI, Battery
 -- ============================================================================
 
+local TAB_BY_INDEX = { [0] = "main", [1] = "tune", [2] = "monitor" }
+local UI_BY_INDEX = { [0] = "auto", [1] = "low", [2] = "full" }
+
+local function resolveSegmentedValue(idxOrVal, maybeVal, byIndex, validSet)
+    local rawVal = (maybeVal ~= nil and tostring(maybeVal) ~= "") and sys.trim(tostring(maybeVal)) or nil
+    if rawVal and validSet[rawVal] then
+        return rawVal
+    end
+    local rawFirst = (idxOrVal ~= nil) and sys.trim(tostring(idxOrVal)) or ""
+    if validSet[rawFirst] then
+        return rawFirst
+    end
+    local num = tonumber(rawFirst)
+    if num ~= nil then
+        return byIndex[math.floor(num + 0.5)]
+    end
+    return nil
+end
+
 function onTabMain()
     st.activeTab = "main"
     render()
@@ -398,6 +417,15 @@ end
 
 function onTabMonitor()
     st.activeTab = "monitor"
+    render()
+end
+
+function onTabChange(idxOrVal, maybeVal)
+    local nextTab = resolveSegmentedValue(idxOrVal, maybeVal, TAB_BY_INDEX, { main = true, tune = true, monitor = true })
+    if not nextTab or nextTab == st.activeTab then
+        return
+    end
+    st.activeTab = nextTab
     render()
 end
 
@@ -481,6 +509,23 @@ end
 
 function onUiFull()
     runCmd("loq-power ui full", "Экран: 144Hz...", { ui = "full" }, false, "ui")
+end
+
+function onUiChange(idxOrVal, maybeVal)
+    local nextUi = resolveSegmentedValue(idxOrVal, maybeVal, UI_BY_INDEX, { auto = true, low = true, full = true })
+    if not nextUi then
+        return
+    end
+    if st.lastSnapshot and st.lastSnapshot.uiOv == nextUi then
+        return
+    end
+    if nextUi == "auto" then
+        onUiAuto()
+    elseif nextUi == "low" then
+        onUiLow()
+    else
+        onUiFull()
+    end
 end
 
 function onBatToggle(checked)

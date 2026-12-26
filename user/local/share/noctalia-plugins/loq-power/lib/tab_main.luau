@@ -69,16 +69,22 @@ function M.effectiveFanRpm(fanInfo, fanDraftRpm)
 end
 
 local function buildProfileTile(glyph, title, sub, active, onClickFn, focused)
+    local fill = active and "primary" or "surface_container"
     local fg = active and "on_primary" or "on_surface"
     local subFg = active and "on_primary" or "on_surface_variant"
     local borderCol = active and "primary" or uiCommon.CARD_BORDER
     local borderW = 1
     if focused then
-        borderCol = active and "on_surface" or "primary"
+        borderCol = "secondary"
         borderW = 2
+        if not active then
+            fill = "secondary_container"
+            fg = "on_secondary_container"
+            subFg = "on_secondary_container"
+        end
     end
     return ui.column({
-        fill = active and "primary" or "surface_container",
+        fill = fill,
         border = borderCol,
         borderWidth = borderW,
         radius = 10,
@@ -160,7 +166,7 @@ local function buildTilesGrid(s, st)
             ui.button({
                 text = "Тюнинг",
                 controlSize = "sm",
-                variant = isCustom and "primary" or "secondary",
+                variant = isCustom and "primary" or "default",
                 onClick = "onTabTune",
             }),
         }
@@ -170,7 +176,7 @@ local function buildTilesGrid(s, st)
                 ui.button({
                     text = "Сток",
                     controlSize = "sm",
-                    variant = "secondary",
+                    variant = "default",
                     onClick = "onTdpStock",
                 })
             )
@@ -267,7 +273,7 @@ local function buildFanCard(s, fanDraftRpm, focused)
                         and ui.button({
                             text = "Auto",
                             controlSize = "sm",
-                            variant = (not isManual) and "primary" or "secondary",
+                            variant = (not isManual) and "primary" or "default",
                             onClick = "onFanAuto",
                         })
                     or ui.label({ text = "RO", fontSize = 10, color = "on_surface_variant" }),
@@ -282,7 +288,7 @@ local function buildFanCard(s, fanDraftRpm, focused)
                 ui.button({
                     text = "−",
                     controlSize = "sm",
-                    variant = "secondary",
+                    variant = "outline",
                     onClick = "onFanStepDown",
                 }),
                 ui.slider({
@@ -298,7 +304,7 @@ local function buildFanCard(s, fanDraftRpm, focused)
                 ui.button({
                     text = "+",
                     controlSize = "sm",
-                    variant = "secondary",
+                    variant = "outline",
                     onClick = "onFanStepUp",
                 }),
             })
@@ -319,7 +325,7 @@ local function buildFanCard(s, fanDraftRpm, focused)
 
     return ui.column({
         fill = "surface_container",
-        border = focused and "primary" or uiCommon.CARD_BORDER,
+        border = focused and "secondary" or uiCommon.CARD_BORDER,
         borderWidth = focused and 2 or 1,
         radius = 12,
         paddingH = 11,
@@ -338,8 +344,8 @@ local function buildSystemControlsCard(s, uiFocused, batFocused)
         paddingV = 3,
     }
     if uiFocused then
-        uiRowProps.fill = "primary/0.12"
-        uiRowProps.border = "primary"
+        uiRowProps.fill = "secondary_container"
+        uiRowProps.border = "secondary"
         uiRowProps.borderWidth = 1
     end
 
@@ -352,8 +358,8 @@ local function buildSystemControlsCard(s, uiFocused, batFocused)
         paddingV = 3,
     }
     if batFocused then
-        batRowProps.fill = "primary/0.12"
-        batRowProps.border = "primary"
+        batRowProps.fill = "secondary_container"
+        batRowProps.border = "secondary"
         batRowProps.borderWidth = 1
     end
 
@@ -370,29 +376,29 @@ local function buildSystemControlsCard(s, uiFocused, batFocused)
     }, {
         ui.row(uiRowProps, {
             ui.row({ gap = 6, align = "center" }, {
-                ui.glyph({ name = "device-desktop", color = uiFocused and "primary" or "on_surface_variant", size = 15 }),
-                ui.label({ text = "Экран", fontSize = 12, fontWeight = "semibold", color = "on_surface" }),
+                ui.glyph({ name = "device-desktop", color = uiFocused and "on_secondary_container" or "on_surface_variant", size = 15 }),
+                ui.label({ text = "Экран", fontSize = 12, fontWeight = "semibold", color = uiFocused and "on_secondary_container" or "on_surface" }),
             }),
-            uiCommon.buildSegmentedRow({
-                { label = "Auto", value = "auto", onClick = "onUiAuto" },
-                { label = "60Hz", value = "low", onClick = "onUiLow" },
-                { label = "144Hz", value = "full", onClick = "onUiFull" },
-            }, s.uiOv, true, true),
+            uiCommon.buildSegmentedControl({
+                { label = "Auto", value = "auto" },
+                { label = "60Hz", value = "low" },
+                { label = "144Hz", value = "full" },
+            }, s.uiOv, "onUiChange", 1),
         }),
         ui.separator({ thickness = 1 }),
         ui.row(batRowProps, {
             ui.row({ gap = 6, align = "center" }, {
                 ui.glyph({
                     name = s.isConservation and "battery-eco" or "battery-charging",
-                    color = (s.isConservation or batFocused) and "primary" or "on_surface_variant",
+                    color = batFocused and "on_secondary_container" or (s.isConservation and "primary" or "on_surface_variant"),
                     size = 15,
                 }),
                 ui.column({ gap = 1 }, {
-                    ui.label({ text = "Лимит заряда 80%", fontSize = 12, fontWeight = "semibold", color = "on_surface" }),
+                    ui.label({ text = "Лимит заряда 80%", fontSize = 12, fontWeight = "semibold", color = batFocused and "on_secondary_container" or "on_surface" }),
                     ui.label({
                         text = s.isConservation and "Eco (Long Life активен)" or "Выкл · зарядка до 100%",
                         fontSize = 10,
-                        color = "on_surface_variant",
+                        color = batFocused and "on_secondary_container" or "on_surface_variant",
                     }),
                 }),
             }),

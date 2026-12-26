@@ -59,16 +59,19 @@ local function buildWmiSliderRow(s, wmiDrafts, spec, focused)
         paddingV = 2,
     }
     if focused then
-        rowProps.fill = "primary/0.12"
-        rowProps.border = "primary"
+        rowProps.fill = "secondary_container"
+        rowProps.border = "secondary"
         rowProps.borderWidth = 1
+        if valColor == "on_surface_variant" or valColor == "on_surface" then
+            valColor = "on_secondary_container"
+        end
     end
 
     return ui.column(rowProps, {
         ui.row({ justify = "space_between", align = "center", gap = 4 }, {
-            ui.label({ text = spec.label, fontSize = 11, fontWeight = "semibold", color = focused and "primary" or "on_surface" }),
+            ui.label({ text = spec.label, fontSize = 11, fontWeight = "semibold", color = focused and "on_secondary_container" or "on_surface" }),
             ui.row({ gap = 4, align = "center" }, {
-                ui.label({ text = rangeText, fontSize = 9, color = "on_surface_variant" }),
+                ui.label({ text = rangeText, fontSize = 9, color = focused and "on_secondary_container" or "on_surface_variant" }),
                 ui.label({ text = valText, fontSize = 11, fontWeight = "bold", color = valColor }),
             }),
         }),
@@ -76,7 +79,7 @@ local function buildWmiSliderRow(s, wmiDrafts, spec, focused)
             ui.button({
                 text = "−",
                 controlSize = "sm",
-                variant = "secondary",
+                variant = "outline",
                 onClick = "onWmiDown_" .. spec.key,
             }),
             ui.slider({
@@ -92,7 +95,7 @@ local function buildWmiSliderRow(s, wmiDrafts, spec, focused)
             ui.button({
                 text = "+",
                 controlSize = "sm",
-                variant = "secondary",
+                variant = "outline",
                 onClick = "onWmiUp_" .. spec.key,
             }),
         }),
@@ -149,7 +152,7 @@ function M.buildTuneTab(s, st)
                 and ui.button({
                     text = "В сток",
                     controlSize = "sm",
-                    variant = "secondary",
+                    variant = "default",
                     onClick = "onTdpStock",
                 })
             or ui.button({
@@ -231,19 +234,19 @@ function M.buildTuneTab(s, st)
         paddingV = 3,
     }
     if powerdFocused then
-        powerdRowProps.fill = "primary/0.12"
-        powerdRowProps.border = "primary"
+        powerdRowProps.fill = "secondary_container"
+        powerdRowProps.border = "secondary"
         powerdRowProps.borderWidth = 1
     end
     table.insert(
         gpuRows,
         ui.row(powerdRowProps, {
             ui.column({ gap = 1 }, {
-                ui.label({ text = "nvidia-powerd (>45W)", fontSize = 11, fontWeight = "semibold", color = powerdFocused and "primary" or "on_surface" }),
+                ui.label({ text = "nvidia-powerd (>45W)", fontSize = 11, fontWeight = "semibold", color = powerdFocused and "on_secondary_container" or "on_surface" }),
                 ui.label({
                     text = s.powerdOn and "Активен · cTGP/Boost ON" or "Выкл · потолок 45W",
                     fontSize = 9,
-                    color = "on_surface_variant",
+                    color = powerdFocused and "on_secondary_container" or "on_surface_variant",
                 }),
             }),
             ui.toggle({
@@ -295,7 +298,7 @@ function M.buildTuneTab(s, st)
                     ui.button({
                         text = item.text,
                         controlSize = "sm",
-                        variant = item.active and "primary" or "secondary",
+                        variant = item.active and "primary" or "default",
                         flexGrow = 1,
                         onClick = item.onClick,
                     })
@@ -331,7 +334,7 @@ function M.buildTuneTab(s, st)
                 ui.button({
                     text = "На Fn+Q",
                     controlSize = "sm",
-                    variant = "secondary",
+                    variant = "default",
                     onClick = "onPresetSetFnq",
                 })
             )
@@ -342,7 +345,7 @@ function M.buildTuneTab(s, st)
                 ui.button({
                     text = "Удалить",
                     controlSize = "sm",
-                    variant = "secondary",
+                    variant = "destructive",
                     onClick = "onPresetDelete",
                 })
             )
@@ -352,7 +355,7 @@ function M.buildTuneTab(s, st)
                 ui.button({
                     text = "Сброс",
                     controlSize = "sm",
-                    variant = "secondary",
+                    variant = "default",
                     onClick = "onPresetDelete",
                 })
             )

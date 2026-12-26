@@ -21,57 +21,34 @@ function M.tempColor(t)
     return "on_surface"
 end
 
-function M.buildSegmentedRow(items, activeVal, compact, inRow, equalWidth)
-    local padV = compact and 5 or 7
-    local padH = (equalWidth == false) and 10 or 6
-    local fontSz = compact and 11 or 12
-    local glyphSz = compact and 12 or 14
-    local segChildren = {}
-    for _, item in ipairs(items) do
-        local active = (item.value == activeVal)
-        local fg = active and "on_primary" or "on_surface_variant"
-        local inner = {}
-        if item.glyph then
-            table.insert(inner, ui.glyph({ name = item.glyph, color = fg, size = glyphSz }))
-        end
-        table.insert(
-            inner,
-            ui.label({
-                text = item.label,
-                fontSize = fontSz,
-                fontWeight = active and "bold" or "semibold",
-                color = fg,
-            })
-        )
-        local segProps = {
-            radius = 7,
-            paddingH = padH,
-            paddingV = padV,
-            gap = 5,
-            align = "center",
-            justify = "center",
-            onClick = item.onClick,
+function M.buildSegmentedControl(items, activeVal, onChangeFn, flexGrow)
+    local options = {}
+    local selectedIdx = 0
+    for i, item in ipairs(items) do
+        local opt = {
+            label = item.label,
+            value = item.value,
         }
-        if equalWidth ~= false then
-            segProps.flexGrow = 1
+        if item.glyph then
+            opt.glyph = item.glyph
         end
-        if active then
-            segProps.fill = "primary"
+        if item.tooltip then
+            opt.tooltip = item.tooltip
         end
-        table.insert(segChildren, ui.row(segProps, inner))
+        table.insert(options, opt)
+        if item.value == activeVal then
+            selectedIdx = i - 1
+        end
     end
-    local trackProps = {
-        fill = "surface_container_low",
-        border = "outline_variant/0.45",
-        borderWidth = 1,
-        radius = 10,
-        padding = 3,
-        gap = 3,
+    local props = {
+        options = options,
+        selectedIndex = selectedIdx,
+        onChange = onChangeFn,
     }
-    if inRow then
-        trackProps.flexGrow = 1
+    if flexGrow then
+        props.flexGrow = flexGrow
     end
-    return ui.row(trackProps, segChildren)
+    return ui.segmented(props)
 end
 
 function M.buildHeader(s, activeTab, statusNote)
@@ -113,11 +90,11 @@ function M.buildHeader(s, activeTab, statusNote)
                 }),
             }),
         }),
-        M.buildSegmentedRow({
-            { label = "Управление", value = "main", glyph = "settings", onClick = "onTabMain" },
-            { label = "Тюнинг", value = "tune", glyph = "adjustments-horizontal", onClick = "onTabTune" },
-            { label = "Монитор", value = "monitor", glyph = "activity", onClick = "onTabMonitor" },
-        }, activeTab, true, false, false),
+        M.buildSegmentedControl({
+            { label = "Управление", value = "main", glyph = "settings" },
+            { label = "Тюнинг", value = "tune", glyph = "adjustments-horizontal" },
+            { label = "Монитор", value = "monitor", glyph = "activity" },
+        }, activeTab, "onTabChange"),
         ui.row({
             fill = "surface_container",
             border = M.CARD_BORDER,
